@@ -1,6 +1,6 @@
 {
   "name": "advantun-hub",
-  "version": "1.6.5",
+  "version": "1.7.0",
   "description": "Advantun Hub - Centro de trabajo unificado para Windows 11",
   "main": "dist-electron/electron/main.js",
   "author": "Advantun",
