@@ -2,7 +2,7 @@ import { app } from 'electron';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { detectWhatsAppPath } from './nativeIntegrations';
+import { detectWhatsAppPath, isShellAppsFolderUri, resolveWindowsAppsExeToShellUri } from './nativeIntegrations';
 import { normalizeCompanionCharacter } from '../shared/companions';
 import { normalizeLanguage } from '../shared/i18n';
 import { inferPlatformCategory } from '../shared/platforms';
@@ -348,11 +348,22 @@ export function createDefaultConfig(skipDetect = false): AppConfig {
 }
 
 export function enrichToolsWithExists(tools: LocalToolItem[]): LocalToolItem[] {
-  return tools.map((tool) => ({
-    ...tool,
-    embedInApp: tool.embedInApp !== undefined ? tool.embedInApp : true,
-    exists: Boolean(tool.path && fs.existsSync(tool.path)),
-  }));
+  return tools.map((tool) => {
+    let resolvedPath = (tool.path || '').trim();
+    if (resolvedPath && /\\Program Files\\WindowsApps\\/i.test(resolvedPath)) {
+      const shellUri = resolveWindowsAppsExeToShellUri(resolvedPath);
+      if (shellUri) resolvedPath = shellUri;
+    }
+    const exists = Boolean(
+      resolvedPath && (isShellAppsFolderUri(resolvedPath) || fs.existsSync(resolvedPath)),
+    );
+    return {
+      ...tool,
+      path: resolvedPath,
+      embedInApp: tool.embedInApp !== undefined ? tool.embedInApp : true,
+      exists,
+    };
+  });
 }
 
 export class ConfigStore {

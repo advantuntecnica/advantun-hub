@@ -86,7 +86,9 @@ import {
   detectLocalGoogleDrive,
   detectNativeOutlookPath,
   detectWhatsAppPath,
+  isShellAppsFolderUri,
   listLocalDriveDir,
+  resolveWindowsAppsExeToShellUri,
   searchLocalDrive,
 } from './nativeIntegrations';
 import {
@@ -1986,7 +1988,12 @@ function registerIpcHandlers(): void {
       properties: ['openFile'],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
-    return res.filePaths[0];
+    const picked = res.filePaths[0];
+    if (/\\Program Files\\WindowsApps\\/i.test(picked)) {
+      const shellUri = resolveWindowsAppsExeToShellUri(picked);
+      if (shellUri) return shellUri;
+    }
+    return picked;
   });
 
   ipcMain.handle('dialog:pick-tool-dir', async (event, kind?: LocalToolKind) => {
@@ -2313,7 +2320,7 @@ function registerIpcHandlers(): void {
     });
 
     for (const tool of cfg.tools) {
-      const configured = Boolean(tool.path && (/^shell:AppsFolder\\/i.test(tool.path) || fs.existsSync(tool.path)));
+      const configured = Boolean(tool.path && (isShellAppsFolderUri(tool.path) || fs.existsSync(tool.path)));
       template.push({
         label: configured ? tool.name : `${tool.name} (${tr(lang, 'sin configurar', 'not configured')})`,
         sublabel: tool.subtitle || undefined,

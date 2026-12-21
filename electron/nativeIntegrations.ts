@@ -163,6 +163,11 @@ export function detectWhatsAppPath(): { path: string; source: string } | null {
   return null;
 }
 
+export function isShellAppsFolderUri(targetPath?: string | null): boolean {
+  const trimmed = (targetPath || '').trim();
+  return /^shell:AppsFolder\\.+$/i.test(trimmed);
+}
+
 /**
  * If a user selected a direct .exe inside "C:\Program Files\WindowsApps\<PackageFullName>\...",
  * resolves it to its proper "shell:AppsFolder\<PackageFamilyName>!<AppId>" activation URI
