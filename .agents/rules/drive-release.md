@@ -1,13 +1,12 @@
----
-trigger: always_on
----
+# Publicación automática de releases de Advantun Hub en GitHub Privado
 
-# Publicación automática de releases de Advantun Hub en Google Drive
+A partir de la migración a GitHub, **ya no se suben releases a Google Drive**. Cada vez que se realicen cambios o el usuario pida generar/compilar un nuevo release de **Advantun Hub**:
 
-Cada vez que el usuario pida generar/compilar un nuevo `.exe` o release de **Advantun Hub** en este proyecto:
-
-1. Incrementá el número de versión en `package.json` (por ejemplo `1.0.0` → `1.1.0` → `1.2.0`, o patch `1.1.1` si es un hotfix menor) antes de compilar.
-2. Compilá y empaquetá con `npm run dist` (o ejecutá directamente `scripts/publish-drive-release.ps1 -BumpMinor -Notes "Resumen breve"`).
-3. Subí el instalador `.msi` recién generado (`release/Advantun Hub <version>.msi`, o `.exe` si corresponde) a Google Drive usando `gdrive` dentro de la carpeta padre configurada en `.drive-release.json` (`Advantun Hub Releases`, ID `1o8lLD3YBTq7InP2zp3Lo2aTl2f29YeoK`), creando siempre una nueva subcarpeta llamada `Advantun Hub release vX.X` (p. ej. `Advantun Hub release v1.3`, `Advantun Hub release v1.4`).
-4. Actualizá en el lugar el archivo `latest.json` (`manifestFileId`: `1LPLxlCLo_4Ek_Ub4pxxz9VmE074ulj5C`) con `gdrive mutate update` indicando la nueva `version`, `shortVersion`, `fileId`, `fileName`, `downloadUrl`, `sizeBytes`, `sha256` y `notes`, para que las instalaciones activas reciban la notificación de auto-actualización dentro de la app.
-5. Al finalizar, pasale al usuario tanto la ruta local del `.exe` como el enlace directo de Google Drive de la carpeta de ese release.
+1. Incrementá el número de versión en `package.json` (por ejemplo `1.7.0` → `1.7.1`, o minor `1.8.0` si son varias funciones nuevas) antes de compilar.
+2. Ejecutá `scripts/publish-github-release.ps1 -Notes "Resumen breve"` (o compilá con `npm run build` + `npx electron-builder --config.electronDist="node_modules/electron/dist"` y luego `scripts/publish-github-release.ps1 -SkipBuild -Notes "..."`).
+3. El script:
+   - Copia el token de solo lectura `.github-updater.local.json` (ignorado por Git) a `assets/updater-config.json` (ignorado por Git) para que el `.msi` pueda consultar actualizaciones en el repo privado `advantuntecnica/advantun-hub`.
+   - Hace `git add`, `git commit` y `git push origin main` al repositorio privado.
+   - Publica el GitHub Release `vX.X.X` adjuntando `release/Advantun Hub X.X.X.msi` y `latest.json` (con SHA-256), para que todas las PCs reciban la actualización automática dentro de la app.
+4. **NUNCA** commitees `.github-updater.local.json` ni `assets/updater-config.json` en Git.
+5. Al finalizar, pasale al usuario tanto la ruta local del `.msi` como el enlace directo del Release en GitHub.

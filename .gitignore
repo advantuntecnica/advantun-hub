@@ -11,6 +11,7 @@ release/
 .env.*
 .github-updater.local.json
 .github-release.local.json
+assets/updater-config.json
 
 # OS & Editor
 .DS_Store
