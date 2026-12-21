@@ -84,8 +84,13 @@ if ($gitStatus) {
 
 # Create or replace GitHub Release on the private repository
 Write-Host "Publicando release $tag en GitHub privado..." -ForegroundColor Cyan
-gh release view $tag *> $null
-if ($LASTEXITCODE -eq 0) {
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$null = (& gh release view $tag 2>&1)
+$releaseExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevPref
+
+if ($releaseExists) {
   gh release upload $tag $msiPath "$manifestPath#latest.json" --clobber
   gh release edit $tag --title "Advantun Hub $tag" --notes $releaseNotes
 } else {
