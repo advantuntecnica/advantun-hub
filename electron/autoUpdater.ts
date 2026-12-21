@@ -1,0 +1,608 @@
+import { spawn } from 'child_process';
+import crypto from 'crypto';
+import { app } from 'electron';
+import fs from 'fs';
+import http from 'http';
+import https from 'https';
+import os from 'os';
+import path from 'path';
+import { tr } from '../shared/i18n';
+import type { AppLanguage, AppToastEvent, AppUpdateInfo, AppUpdateState } from '../shared/types';
+
+/** Permanent Google Drive file ID of `latest.json` inside the public `Advantun Hub Releases` folder. */
+export const DRIVE_MANIFEST_FILE_ID = '1LPLxlCLo_4Ek_Ub4pxxz9VmE074ulj5C';
+
+const CHECK_INITIAL_DELAY_MS = 8_000;
+const CHECK_INTERVAL_MS = 3 * 60 * 1000; // every 3 minutes
+const MAX_REDIRECTS = 8;
+
+function parseSemver(v: string): [number, number, number] {
+  const clean = (v || '').trim().replace(/^v/i, '');
+  const parts = clean.split('.').map((n) => parseInt(n, 10));
+  return [
+    Number.isFinite(parts[0]) ? parts[0] : 0,
+    Number.isFinite(parts[1]) ? parts[1] : 0,
+    Number.isFinite(parts[2]) ? parts[2] : 0,
+  ];
+}
+
+export function isNewerVersion(remote: string, current: string): boolean {
+  const r = parseSemver(remote);
+  const c = parseSemver(current);
+  for (let i = 0; i < 3; i++) {
+    if (r[i] > c[i]) return true;
+    if (r[i] < c[i]) return false;
+  }
+  return false;
+}
+
+function getRequest(url: string, redirects = 0): Promise<http.IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    if (redirects > MAX_REDIRECTS) {
+      reject(new Error('Too many HTTP redirects'));
+      return;
+    }
+    const parsed = new URL(url);
+    const mod = parsed.protocol === 'http:' ? http : https;
+    const req = mod.get(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || undefined,
+        path: `${parsed.pathname}${parsed.search}`,
+        headers: {
+          'User-Agent': 'AdvantunHub-Updater/1.0',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
+        timeout: 25_000,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, url).toString();
+          getRequest(nextUrl, redirects + 1).then(resolve, reject);
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${status}`));
+          return;
+        }
+        resolve(res);
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+  });
+}
+
+function fetchText(url: string): Promise<string> {
+  return getRequest(url).then(
+    (res) =>
+      new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+        res.on('error', reject);
+      }),
+  );
+}
+
+function extractDriveConfirmUrl(html: string, fallbackFileId: string): string | null {
+  // Handle Google Drive virus-scan confirmation form if encountered
+  const actionMatch = html.match(/action="([^"]+)"/i);
+  const confirmMatch = html.match(/name="confirm"\s+value="([^"]+)"/i);
+  const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/i);
+  if (actionMatch && confirmMatch) {
+    const base = actionMatch[1].replace(/&amp;/g, '&');
+    const url = new URL(base);
+    url.searchParams.set('id', fallbackFileId);
+    url.searchParams.set('export', 'download');
+    url.searchParams.set('confirm', confirmMatch[1]);
+    if (uuidMatch) url.searchParams.set('uuid', uuidMatch[1]);
+    return url.toString();
+  }
+  return null;
+}
+
+export class DriveAutoUpdater {
+  private state: AppUpdateState;
+  private initTimer: NodeJS.Timeout | null = null;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private notifiedVersion: string | null = null;
+  private isDownloading = false;
+
+  constructor(
+    private getLanguage: () => AppLanguage,
+    private onStateChanged: (state: AppUpdateState) => void,
+    private onToast: (toast: AppToastEvent) => void,
+    private onBeforeQuit: () => void,
+  ) {
+    const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
+    this.state = {
+      status: 'idle',
+      currentVersion: app.getVersion() || '1.0.0',
+      availableUpdate: null,
+      progressPercent: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      targetInstallPath: portableExe || path.join(app.getPath('downloads'), 'Advantun Hub.exe'),
+      isPortable: Boolean(portableExe),
+    };
+  }
+
+  private resolveTargetInstallPath(info?: AppUpdateInfo | null): string {
+    const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
+    if (portableExe) return portableExe;
+    const isMsi = Boolean(info?.fileName?.toLowerCase().endsWith('.msi'));
+    if (isMsi) {
+      return path.dirname(app.getPath('exe'));
+    }
+    const fileName = info?.fileName || (info?.version ? `Advantun Hub ${info.version}.exe` : 'Advantun Hub.exe');
+    return path.join(app.getPath('downloads'), fileName);
+  }
+
+  public getState(): AppUpdateState {
+    return { ...this.state };
+  }
+
+  private setState(patch: Partial<AppUpdateState>): void {
+    this.state = { ...this.state, ...patch };
+    this.onStateChanged(this.getState());
+  }
+
+  public startBackgroundPolling(): void {
+    this.stop();
+    this.initTimer = setTimeout(() => {
+      void this.checkForUpdates(false);
+    }, CHECK_INITIAL_DELAY_MS);
+    this.pollTimer = setInterval(() => {
+      void this.checkForUpdates(false);
+    }, CHECK_INTERVAL_MS);
+  }
+
+  public stop(): void {
+    if (this.initTimer) {
+      clearTimeout(this.initTimer);
+      this.initTimer = null;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  public async checkForUpdates(manual = false): Promise<AppUpdateState> {
+    if (this.isDownloading || this.state.status === 'installing') {
+      return this.getState();
+    }
+
+    const lang = this.getLanguage();
+    this.setState({ status: 'checking', error: undefined });
+
+    const ts = Date.now();
+    const urls = [
+      `https://drive.usercontent.google.com/download?id=${DRIVE_MANIFEST_FILE_ID}&export=download&confirm=t&_t=${ts}`,
+      `https://drive.google.com/uc?export=download&id=${DRIVE_MANIFEST_FILE_ID}&_t=${ts}`,
+    ];
+
+    let parsed: AppUpdateInfo | null = null;
+    let lastErr = '';
+
+    for (const url of urls) {
+      try {
+        const raw = await fetchText(url);
+        const trimmed = raw.trim();
+        if (!trimmed.startsWith('{')) {
+          lastErr = 'Manifest response is not JSON';
+          continue;
+        }
+        const json = JSON.parse(trimmed) as Partial<AppUpdateInfo>;
+        if (json && typeof json.version === 'string' && typeof json.fileId === 'string') {
+          parsed = {
+            version: json.version,
+            shortVersion: json.shortVersion,
+            fileId: json.fileId,
+            fileName: json.fileName || `Advantun Hub ${json.version}.exe`,
+            downloadUrl:
+              json.downloadUrl ||
+              `https://drive.usercontent.google.com/download?id=${json.fileId}&export=download&confirm=t`,
+            sizeBytes: typeof json.sizeBytes === 'number' ? json.sizeBytes : undefined,
+            sha256: typeof json.sha256 === 'string' ? json.sha256 : undefined,
+            notes: typeof json.notes === 'string' ? json.notes : undefined,
+            publishedAt: typeof json.publishedAt === 'string' ? json.publishedAt : undefined,
+          };
+          break;
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (!parsed) {
+      this.setState({
+        status: manual ? 'error' : 'idle',
+        error: manual
+          ? tr(
+              lang,
+              `No se pudo verificar actualizaciones (${lastErr || 'sin conexión'}).`,
+              `Could not check for updates (${lastErr || 'offline'}).`,
+            )
+          : undefined,
+        lastCheckedAt: Date.now(),
+      });
+      return this.getState();
+    }
+
+    const current = this.state.currentVersion;
+    if (isNewerVersion(parsed.version, current)) {
+      const displayVer = parsed.shortVersion ? `v${parsed.shortVersion}` : `v${parsed.version}`;
+      this.setState({
+        status: 'available',
+        availableUpdate: parsed,
+        progressPercent: 0,
+        downloadedBytes: 0,
+        totalBytes: parsed.sizeBytes || 0,
+        targetInstallPath: this.resolveTargetInstallPath(parsed),
+        lastCheckedAt: Date.now(),
+        error: undefined,
+      });
+
+      if (manual || this.notifiedVersion !== parsed.version) {
+        this.notifiedVersion = parsed.version;
+        this.onToast({
+          id: `app-update-${parsed.version}-${Date.now()}`,
+          type: 'info',
+          title: tr(
+            lang,
+            `Nueva versión disponible: Advantun Hub ${displayVer}`,
+            `New version available: Advantun Hub ${displayVer}`,
+          ),
+          message:
+            parsed.notes ||
+            tr(
+              lang,
+              'Hacé clic para descargar, instalar y reiniciar automáticamente.',
+              'Click to download, install and restart automatically.',
+            ),
+          actionLabel: tr(lang, 'Descargar y actualizar', 'Download & update'),
+          actionType: 'start-app-update',
+        });
+      }
+    } else {
+      this.setState({
+        status: 'up-to-date',
+        availableUpdate: null,
+        lastCheckedAt: Date.now(),
+        error: undefined,
+      });
+      if (manual) {
+        this.onToast({
+          id: `app-uptodate-${Date.now()}`,
+          type: 'success',
+          title: tr(lang, 'Advantun Hub está actualizado', 'Advantun Hub is up to date'),
+          message: tr(lang, `Tenés instalada la última versión (v${current}).`, `You are running the latest version (v${current}).`),
+        });
+      }
+    }
+
+    return this.getState();
+  }
+
+  public async downloadUpdate(): Promise<{ ok: boolean; error?: string }> {
+    const info = this.state.availableUpdate;
+    const lang = this.getLanguage();
+    if (!info) {
+      return { ok: false, error: tr(lang, 'No hay ninguna actualización disponible.', 'No update available.') };
+    }
+    if (this.isDownloading) {
+      return { ok: true };
+    }
+
+    this.isDownloading = true;
+    const isMsi = info.fileName.toLowerCase().endsWith('.msi');
+    const ext = isMsi ? 'msi' : 'exe';
+    const tempPath = path.join(os.tmpdir(), `AdvantunHub-Update-${info.version}-${Date.now()}.${ext}`);
+    this.setState({
+      status: 'downloading',
+      progressPercent: 0,
+      downloadedBytes: 0,
+      totalBytes: info.sizeBytes || 0,
+      error: undefined,
+    });
+
+    try {
+      await this.downloadFileFromDrive(info.downloadUrl, info.fileId, tempPath, info.sizeBytes || 0);
+
+      // Verify binary header: OLE2 Compound File (D0 CF 11 E0) for .msi, or PE ('MZ') for .exe
+      const fd = fs.openSync(tempPath, 'r');
+      const header = Buffer.alloc(4);
+      fs.readSync(fd, header, 0, 4, 0);
+      fs.closeSync(fd);
+      const validHeader = isMsi
+        ? header[0] === 0xd0 && header[1] === 0xcf && header[2] === 0x11 && header[3] === 0xe0
+        : header[0] === 0x4d && header[1] === 0x5a;
+      if (!validHeader) {
+        throw new Error(
+          tr(
+            lang,
+            `El archivo descargado no es un .${ext} válido (verificá que el enlace de Drive sea público).`,
+            `Downloaded file is not a valid .${ext} installer (check Drive public link).`,
+          ),
+        );
+      }
+
+      // Verify SHA-256 if provided in manifest
+      if (info.sha256) {
+        const hash = await this.computeSha256(tempPath);
+        if (hash.toLowerCase() !== info.sha256.trim().toLowerCase()) {
+          throw new Error(
+            tr(
+              lang,
+              'Error de integridad (SHA-256 no coincide). Reintentá la descarga.',
+              'Integrity check failed (SHA-256 mismatch). Please retry.',
+            ),
+          );
+        }
+      }
+
+      this.isDownloading = false;
+      const targetPath = this.resolveTargetInstallPath(info);
+      this.setState({
+        status: 'downloaded',
+        progressPercent: 100,
+        downloadedPath: tempPath,
+        targetInstallPath: targetPath,
+        error: undefined,
+      });
+
+      this.onToast({
+        id: `app-update-ready-${Date.now()}`,
+        type: 'success',
+        title: tr(lang, `Advantun Hub v${info.version} listo para instalar`, `Advantun Hub v${info.version} ready to install`),
+        message: tr(
+          lang,
+          `Destino: ${targetPath}. Al instalar se cerrará, actualizará y volverá a abrirse sola.`,
+          `Target: ${targetPath}. Installing will close, update and relaunch automatically.`,
+        ),
+        actionLabel: tr(lang, 'Instalar y reiniciar', 'Install & restart'),
+        actionType: 'install-app-update',
+      });
+
+      return { ok: true };
+    } catch (err) {
+      this.isDownloading = false;
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {}
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setState({
+        status: 'error',
+        error: msg,
+      });
+      this.onToast({
+        id: `app-update-err-${Date.now()}`,
+        type: 'error',
+        title: tr(lang, 'Error al descargar actualización', 'Update download failed'),
+        message: msg,
+      });
+      return { ok: false, error: msg };
+    }
+  }
+
+  private async downloadFileFromDrive(
+    url: string,
+    fileId: string,
+    destPath: string,
+    expectedSize: number,
+    allowHtmlRetry = true,
+  ): Promise<void> {
+    const res = await getRequest(url);
+    const contentType = String(res.headers['content-type'] || '').toLowerCase();
+
+    if (contentType.includes('text/html') && allowHtmlRetry) {
+      const html = await new Promise<string>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+        res.on('error', reject);
+      });
+      const confirmUrl = extractDriveConfirmUrl(html, fileId);
+      if (confirmUrl) {
+        return this.downloadFileFromDrive(confirmUrl, fileId, destPath, expectedSize, false);
+      }
+      throw new Error('Google Drive returned HTML instead of the .exe file.');
+    }
+
+    const headerLen = parseInt(String(res.headers['content-length'] || '0'), 10);
+    const totalBytes = headerLen > 0 ? headerLen : expectedSize;
+    let downloadedBytes = 0;
+    let lastEmit = 0;
+
+    await new Promise<void>((resolve, reject) => {
+      const out = fs.createWriteStream(destPath);
+      res.on('data', (chunk: Buffer) => {
+        downloadedBytes += chunk.length;
+        const now = Date.now();
+        if (now - lastEmit >= 220) {
+          lastEmit = now;
+          const pct = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : 0;
+          this.setState({
+            progressPercent: pct,
+            downloadedBytes,
+            totalBytes,
+          });
+        }
+      });
+      res.pipe(out);
+      out.on('finish', () => {
+        out.close();
+        resolve();
+      });
+      out.on('error', reject);
+      res.on('error', reject);
+    });
+  }
+
+  private computeSha256(filePath: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const hash = crypto.createHash('sha256');
+      const stream = fs.createReadStream(filePath);
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('end', () => resolve(hash.digest('hex')));
+      stream.on('error', reject);
+    });
+  }
+
+  public async installAndRestart(): Promise<{ ok: boolean; error?: string }> {
+    const downloadedPath = this.state.downloadedPath;
+    const info = this.state.availableUpdate;
+    const lang = this.getLanguage();
+
+    if (!downloadedPath || !fs.existsSync(downloadedPath) || !info) {
+      return {
+        ok: false,
+        error: tr(lang, 'Primero descargá la actualización.', 'Download the update first.'),
+      };
+    }
+
+    this.setState({ status: 'installing' });
+
+    const isMsi = downloadedPath.toLowerCase().endsWith('.msi');
+    const currentExe = app.getPath('exe');
+    const targetExe = this.resolveTargetInstallPath(info);
+    const targetDir = path.dirname(targetExe);
+    const fallbackExe = path.join(targetDir, info.fileName || `Advantun Hub ${info.version}.exe`);
+
+    const stamp = Date.now();
+    const scriptPath = path.join(os.tmpdir(), `advantun-apply-update-${stamp}.ps1`);
+    const vbsPath = path.join(os.tmpdir(), `advantun-launch-updater-${stamp}.vbs`);
+    const logPath = path.join(os.tmpdir(), 'advantun-updater.log');
+
+    const escPs = (p: string) => p.replace(/'/g, "''");
+
+    const psScript = isMsi
+      ? [
+          `$ErrorActionPreference = 'Continue'`,
+          `$log = '${escPs(logPath)}'`,
+          `function Log($m) { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $m) -ErrorAction SilentlyContinue }`,
+          `Log "Starting MSI update to v${info.version}. PID=${process.pid} MSI=${downloadedPath}"`,
+          `$pidToWait = ${process.pid}`,
+          `for ($i = 0; $i -lt 80; $i++) {`,
+          `  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }`,
+          `  Start-Sleep -Milliseconds 250`,
+          `}`,
+          `for ($k = 0; $k -lt 40; $k++) {`,
+          `  $still = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.ExecutablePath + '').ToLowerInvariant() -like '*\\advantun hub.exe' }`,
+          `  if (-not $still) { break }`,
+          `  if ($k -ge 20) { foreach ($p in $still) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }`,
+          `  Start-Sleep -Milliseconds 250`,
+          `}`,
+          `Start-Sleep -Milliseconds 700`,
+          `$msi = '${escPs(downloadedPath)}'`,
+          `Log "Running msiexec /i $msi /qb!"`,
+          `$proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/qb!') -Wait -PassThru`,
+          `Log "msiexec exited with code $($proc.ExitCode)"`,
+          `Start-Sleep -Milliseconds 800`,
+          `$candidates = @(`,
+          `  '${escPs(currentExe)}',`,
+          `  (Join-Path $env:ProgramFiles 'Advantun Hub\\Advantun Hub.exe'),`,
+          `  (Join-Path \${env:ProgramFiles(x86)} 'Advantun Hub\\Advantun Hub.exe')`,
+          `)`,
+          `$launchExe = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1`,
+          `if ($launchExe) {`,
+          `  Log "Relaunching installed app: $launchExe"`,
+          `  Start-Process -FilePath $launchExe -WorkingDirectory (Split-Path -Parent $launchExe)`,
+          `}`,
+          `Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue`,
+          `Remove-Item -LiteralPath '${escPs(vbsPath)}' -Force -ErrorAction SilentlyContinue`,
+          `Remove-Item -LiteralPath '${escPs(scriptPath)}' -Force -ErrorAction SilentlyContinue`,
+        ].join('\r\n')
+      : [
+          `$ErrorActionPreference = 'Continue'`,
+          `$log = '${escPs(logPath)}'`,
+          `function Log($m) { Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $m) -ErrorAction SilentlyContinue }`,
+          `Log "Starting update to v${info.version}. PID=${process.pid} SRC=${downloadedPath} DST=${targetExe}"`,
+          `$pidToWait = ${process.pid}`,
+          `$src = '${escPs(downloadedPath)}'`,
+          `$dst = '${escPs(targetExe)}'`,
+          `$dstLower = $dst.ToLowerInvariant()`,
+          `$fallback = '${escPs(fallbackExe)}'`,
+          `$targetDir = '${escPs(targetDir)}'`,
+          `for ($i = 0; $i -lt 80; $i++) {`,
+          `  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }`,
+          `  Start-Sleep -Milliseconds 250`,
+          `}`,
+          `for ($k = 0; $k -lt 60; $k++) {`,
+          `  $stillRunning = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {`,
+          `    $p = ($_.ExecutablePath + '').ToLowerInvariant()`,
+          `    $p -eq $dstLower -or $p -like '*\\advantun hub.exe'`,
+          `  }`,
+          `  if (-not $stillRunning) { break }`,
+          `  if ($k -ge 24) {`,
+          `    foreach ($proc in $stillRunning) {`,
+          `      Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue`,
+          `    }`,
+          `  }`,
+          `  Start-Sleep -Milliseconds 300`,
+          `}`,
+          `Start-Sleep -Milliseconds 1400`,
+          `$finalExe = $null`,
+          `for ($j = 0; $j -lt 35; $j++) {`,
+          `  try {`,
+          `    if (Test-Path -LiteralPath $dst) {`,
+          `      $fs = [System.IO.File]::Open($dst, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)`,
+          `      $fs.Close()`,
+          `    }`,
+          `    Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop`,
+          `    $finalExe = $dst`,
+          `    break`,
+          `  } catch {`,
+          `    Start-Sleep -Milliseconds 450`,
+          `  }`,
+          `}`,
+          `if (-not $finalExe) {`,
+          `  try {`,
+          `    Copy-Item -LiteralPath $src -Destination $fallback -Force -ErrorAction Stop`,
+          `    $finalExe = $fallback`,
+          `  } catch {`,
+          `    $finalExe = $src`,
+          `  }`,
+          `} else {`,
+          `  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue`,
+          `}`,
+          `Start-Sleep -Milliseconds 600`,
+          `try {`,
+          `  Start-Process -FilePath $finalExe -WorkingDirectory $targetDir -ErrorAction Stop`,
+          `} catch {`,
+          `  Start-Process -FilePath "explorer.exe" -ArgumentList ('"' + $finalExe + '"')`,
+          `}`,
+          `Remove-Item -LiteralPath '${escPs(vbsPath)}' -Force -ErrorAction SilentlyContinue`,
+          `Remove-Item -LiteralPath '${escPs(scriptPath)}' -Force -ErrorAction SilentlyContinue`,
+        ].join('\r\n');
+
+    fs.writeFileSync(scriptPath, psScript, 'utf-8');
+
+    // Launch via WScript.Shell so the updater lives completely outside Electron/NSIS's process tree & job object
+    const vbsContent = `CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""${scriptPath.replace(/"/g, '""')}""", 0, False\r\n`;
+    fs.writeFileSync(vbsPath, vbsContent, 'utf-8');
+
+    const child = spawn('wscript.exe', ['//B', '//NoLogo', vbsPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+
+    // Cleanly tear down windows & helpers and force-exit Electron so no lingering GPU/renderer process blocks the relaunch
+    this.onBeforeQuit();
+    setTimeout(() => {
+      app.exit(0);
+    }, 220);
+
+    return { ok: true };
+  }
+}

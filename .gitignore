@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Build & Release outputs
+dist/
+dist-electron/
+release/
+
+# Local secrets & updater token (NEVER commit tokens to Git)
+.env
+.env.*
+.github-updater.local.json
+.github-release.local.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+Advantun Hub.lnk
