@@ -35,15 +35,19 @@ jobs:
         run: npm ci
 
       - name: Write optional GitHub updater config
-        if: ${{ secrets.UPDATER_GITHUB_TOKEN != '' }}
         env:
           UPDATER_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
         run: |
           node -e '
             const fs = require("fs");
+            const token = (process.env.UPDATER_TOKEN || "").trim();
+            if (!token) {
+              console.log("UPDATER_GITHUB_TOKEN secret not set; skipping updater-config.json");
+              process.exit(0);
+            }
             fs.writeFileSync(
               "assets/updater-config.json",
-              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token: process.env.UPDATER_TOKEN }, null, 2) + "\n",
+              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token }, null, 2) + "\n",
               "utf8"
             );
           '
@@ -85,16 +89,20 @@ jobs:
         run: npm ci
 
       - name: Write optional GitHub updater config
-        if: ${{ secrets.UPDATER_GITHUB_TOKEN != '' }}
         env:
           UPDATER_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
         shell: pwsh
         run: |
           node -e '
             const fs = require("fs");
+            const token = (process.env.UPDATER_TOKEN || "").trim();
+            if (!token) {
+              console.log("UPDATER_GITHUB_TOKEN secret not set; skipping updater-config.json");
+              process.exit(0);
+            }
             fs.writeFileSync(
               "assets/updater-config.json",
-              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token: process.env.UPDATER_TOKEN }, null, 2) + "\n",
+              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token }, null, 2) + "\n",
               "utf8"
             );
           '
