@@ -66,8 +66,55 @@ function searchShallow(baseDir: string, matcher: (filename: string, fullPath: st
   return '';
 }
 
+export function getBundledToolsDirs(): string[] {
+  const platformSubdir = process.platform === 'win32' ? 'win32' : 'linux';
+  const candidates = [
+    path.join(process.resourcesPath || '', 'tools'),
+    path.join(__dirname, '..', '..', 'bundled-tools', platformSubdir),
+  ];
+  const existing: string[] = [];
+  for (const dir of candidates) {
+    try {
+      if (dir && fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        existing.push(dir);
+      }
+    } catch {
+      // ignore access errors
+    }
+  }
+  return existing;
+}
+
+function findBundledToolPath(relativeCandidates: string[]): string {
+  for (const root of getBundledToolsDirs()) {
+    for (const rel of relativeCandidates) {
+      const full = path.join(root, rel);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return full;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return '';
+}
+
+function isExecutableFile(fullPath: string): boolean {
+  try {
+    const st = fs.statSync(fullPath);
+    if (!st.isFile()) return false;
+    if (process.platform === 'win32') return true;
+    return (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 export function findExecutableInDirectory(dirPath: string, kind?: LocalToolItem['kind']): string {
   if (!dirPath || !fs.existsSync(dirPath)) return '';
+  const isWin = process.platform === 'win32';
   if (kind === 'thedude') {
     const direct = firstExistingPath([
       path.join(dirPath, 'dude.exe'),
@@ -78,12 +125,30 @@ export function findExecutableInDirectory(dirPath: string, kind?: LocalToolItem[
     return searchShallow(dirPath, (f) => f === 'dude.exe' || (f.includes('dude') && f.endsWith('.exe')), 3);
   }
   if (kind === 'putty') {
+    if (!isWin) {
+      const directLinux = firstExistingPath([
+        path.join(dirPath, 'putty'),
+        path.join(dirPath, 'bin', 'putty'),
+        path.join(dirPath, 'putty.exe'),
+      ]);
+      if (directLinux) return directLinux;
+      return searchShallow(dirPath, (f) => f === 'putty' || f === 'putty.exe', 2);
+    }
     return (
       firstExistingPath([path.join(dirPath, 'putty.exe')]) ||
       searchShallow(dirPath, (f) => f === 'putty.exe', 2)
     );
   }
   if (kind === 'winbox4') {
+    if (!isWin) {
+      const directLinux = firstExistingPath([
+        path.join(dirPath, 'WinBox'),
+        path.join(dirPath, 'winbox'),
+        path.join(dirPath, 'WinBox.exe'),
+      ]);
+      if (directLinux) return directLinux;
+      return searchShallow(dirPath, (f, full) => (f === 'winbox' && isExecutableFile(full)) || f === 'winbox.exe', 2);
+    }
     return (
       firstExistingPath([path.join(dirPath, 'WinBox.exe')]) ||
       searchShallow(dirPath, (f) => f === 'winbox.exe', 2)
@@ -95,6 +160,9 @@ export function findExecutableInDirectory(dirPath: string, kind?: LocalToolItem[
       searchShallow(dirPath, (f) => f === 'winbox64.exe' || f === 'winbox.exe', 2)
     );
   }
+  if (!isWin) {
+    return searchShallow(dirPath, (f, full) => f.endsWith('.exe') || f.endsWith('.appimage') || isExecutableFile(full), 2);
+  }
   return searchShallow(dirPath, (f) => f.endsWith('.exe'), 2);
 }
 
@@ -102,12 +170,80 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
   const home = os.homedir();
   const desktop = path.join(home, 'Desktop');
   const downloads = path.join(home, 'Downloads');
+
+  if (process.platform !== 'win32') {
+    const winePrefix = process.env['WINEPREFIX'] || path.join(home, '.wine');
+    const wineDriveC = path.join(winePrefix, 'drive_c');
+
+    const bundledWinbox4 = findBundledToolPath([path.join('winbox4', 'WinBox'), path.join('winbox4', 'winbox')]);
+    const bundledWinbox3 = findBundledToolPath([path.join('winbox3', 'winbox64.exe'), path.join('winbox3', 'winbox.exe')]);
+    const bundledPutty = findBundledToolPath([path.join('putty', 'putty'), path.join('putty', 'putty.exe')]);
+    const bundledDude = findBundledToolPath([path.join('thedude', 'dude.exe')]);
+
+    // On Linux prefer native system PuTTY (installed via .deb dependency), falling back to bundled putty.exe via Wine
+    const putty =
+      firstExistingPath([
+        '/usr/bin/putty',
+        '/usr/local/bin/putty',
+        '/snap/bin/putty',
+        bundledPutty,
+        path.join(wineDriveC, 'Program Files', 'PuTTY', 'putty.exe'),
+        path.join(wineDriveC, 'Program Files (x86)', 'PuTTY', 'putty.exe'),
+      ]) ||
+      searchShallow(desktop, (f) => f === 'putty.exe' || f === 'putty', 2) ||
+      searchShallow(downloads, (f) => f === 'putty.exe', 2);
+
+    const winbox4 =
+      firstExistingPath([
+        bundledWinbox4,
+        '/usr/local/bin/winbox',
+        '/usr/bin/winbox',
+        '/opt/winbox4/WinBox',
+        '/opt/WinBox/WinBox',
+        path.join(home, '.local', 'bin', 'WinBox'),
+        path.join(home, '.local', 'bin', 'winbox'),
+        path.join(home, 'Applications', 'WinBox'),
+      ]) ||
+      searchShallow(desktop, (f, full) => f === 'winbox' && isExecutableFile(full), 2) ||
+      searchShallow(downloads, (f, full) => f === 'winbox' && isExecutableFile(full), 2);
+
+    const winbox3 =
+      firstExistingPath([
+        bundledWinbox3,
+        path.join(wineDriveC, 'Program Files', 'WinBox', 'winbox64.exe'),
+        path.join(desktop, 'winbox64.exe'),
+        path.join(downloads, 'winbox64.exe'),
+      ]) ||
+      searchShallow(desktop, (f) => f === 'winbox64.exe' || (f.includes('winbox') && f.includes('3') && f.endsWith('.exe')), 3) ||
+      searchShallow(downloads, (f) => f === 'winbox64.exe', 2);
+
+    const thedude =
+      firstExistingPath([
+        bundledDude,
+        path.join(wineDriveC, 'Program Files (x86)', 'Dude', 'dude.exe'),
+        path.join(wineDriveC, 'Program Files', 'Dude', 'dude.exe'),
+        path.join(wineDriveC, 'Dude', 'dude.exe'),
+        path.join(desktop, 'Dude', 'dude.exe'),
+        path.join(desktop, 'dude.exe'),
+      ]) ||
+      searchShallow(desktop, (f) => f === 'dude.exe', 3) ||
+      searchShallow(downloads, (f) => f === 'dude.exe', 2);
+
+    return { putty, winbox4, winbox3, thedude };
+  }
+
   const programFiles = process.env['ProgramFiles'] || 'C:\\Program Files';
   const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const localPrograms = path.join(process.env['LOCALAPPDATA'] || path.join(home, 'AppData', 'Local'), 'Programs');
 
+  const bundledWinbox4 = findBundledToolPath([path.join('winbox4', 'WinBox.exe')]);
+  const bundledWinbox3 = findBundledToolPath([path.join('winbox3', 'winbox64.exe'), path.join('winbox3', 'winbox.exe')]);
+  const bundledPutty = findBundledToolPath([path.join('putty', 'putty.exe')]);
+  const bundledDude = findBundledToolPath([path.join('thedude', 'dude.exe')]);
+
   const putty =
     firstExistingPath([
+      bundledPutty,
       path.join(programFiles, 'PuTTY', 'putty.exe'),
       path.join(programFilesX86, 'PuTTY', 'putty.exe'),
       path.join(desktop, 'Herramientas ADV', 'putty.exe'),
@@ -119,6 +255,7 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
 
   const winbox4 =
     firstExistingPath([
+      bundledWinbox4,
       path.join(desktop, 'Herramientas ADV', 'WinBox_Windows', 'WinBox.exe'),
       path.join(desktop, 'WinBox_Windows', 'WinBox.exe'),
       path.join(programFiles, 'WinBox', 'WinBox.exe'),
@@ -130,6 +267,7 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
 
   const winbox3 =
     firstExistingPath([
+      bundledWinbox3,
       path.join(desktop, 'Herramientas ADV', 'winbox64.exe'),
       path.join(desktop, 'Herramientas ADV', 'winbox.exe'),
       path.join(desktop, 'winbox64.exe'),
@@ -141,6 +279,7 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
 
   const thedude =
     firstExistingPath([
+      bundledDude,
       path.join(programFilesX86, 'Dude', 'dude.exe'),
       path.join(programFiles, 'Dude', 'dude.exe'),
       path.join(programFilesX86, 'MikroTik', 'Dude', 'dude.exe'),
@@ -263,6 +402,7 @@ export function getDefaultWebs(): WebAppItem[] {
 
 export function getDefaultTools(skipDetect = false): LocalToolItem[] {
   const detected = skipDetect ? { putty: '', winbox4: '', winbox3: '', thedude: '' } : detectSystemTools();
+  const defaultEmbed = process.platform === 'win32';
   return [
     {
       id: 'winbox4',
@@ -272,7 +412,7 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'winbox4',
       color: '#2563eb',
       icon: 'router',
-      embedInApp: true,
+      embedInApp: defaultEmbed,
     },
     {
       id: 'winbox3',
@@ -282,7 +422,7 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'winbox3',
       color: '#0d9488',
       icon: 'history',
-      embedInApp: true,
+      embedInApp: defaultEmbed,
     },
     {
       id: 'putty',
@@ -292,17 +432,17 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'putty',
       color: '#ea580c',
       icon: 'terminal',
-      embedInApp: true,
+      embedInApp: defaultEmbed,
     },
     {
       id: 'thedude',
       name: 'The Dude',
-      subtitle: 'MikroTik Network Monitor',
+      subtitle: 'MikroTik Network Monitor (7.14.3)',
       path: detected.thedude || '',
       kind: 'thedude',
       color: '#4f46e5',
       icon: 'network',
-      embedInApp: true,
+      embedInApp: defaultEmbed,
     },
   ];
 }
@@ -549,12 +689,15 @@ export class ConfigStore {
           merged.splitRightWebId = merged.webs.find((w) => w.id !== merged.activeWebId)?.id ?? null;
         }
 
-        // Only crawl disk for system tools if at least one tool has an empty path!
-        const hasMissingPath = merged.tools.some((t) => !t.path);
+        // Repair missing or non-existent tool paths (also handles AppImage mount paths changing between launches)
+        const isToolPathMissing = (t: LocalToolItem) =>
+          !t.path || (!isShellAppsFolderUri(t.path) && !fs.existsSync(t.path));
+        const hasMissingPath = merged.tools.some(isToolPathMissing);
         const detected = hasMissingPath ? detectSystemTools() : null;
+        const defaultEmbed = process.platform === 'win32';
         merged.tools = merged.tools.map((t) => {
-          let next = { ...t, embedInApp: t.embedInApp !== undefined ? t.embedInApp : true };
-          if (!next.path && detected) {
+          let next = { ...t, embedInApp: t.embedInApp !== undefined ? t.embedInApp : defaultEmbed };
+          if (isToolPathMissing(next) && detected) {
             if (next.kind === 'putty' && detected.putty) next = { ...next, path: detected.putty };
             if (next.kind === 'winbox4' && detected.winbox4) next = { ...next, path: detected.winbox4 };
             if (next.kind === 'winbox3' && detected.winbox3) next = { ...next, path: detected.winbox3 };

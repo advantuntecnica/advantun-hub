@@ -1,6 +1,6 @@
 import { spawn } from 'child_process';
 import crypto from 'crypto';
-import { app } from 'electron';
+import { app, shell } from 'electron';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -186,6 +186,8 @@ export class DriveAutoUpdater {
     private onBeforeQuit: () => void,
   ) {
     const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
+    const appImagePath = process.env.APPIMAGE || '';
+    const isLinux = process.platform === 'linux';
     this.state = {
       status: 'idle',
       currentVersion: app.getVersion() || '1.0.0',
@@ -193,12 +195,22 @@ export class DriveAutoUpdater {
       progressPercent: 0,
       downloadedBytes: 0,
       totalBytes: 0,
-      targetInstallPath: portableExe || path.join(app.getPath('downloads'), 'Advantun Hub.exe'),
-      isPortable: Boolean(portableExe),
+      targetInstallPath: isLinux
+        ? appImagePath || path.join(app.getPath('downloads'), 'advantun-hub.deb')
+        : portableExe || path.join(app.getPath('downloads'), 'Advantun Hub.exe'),
+      isPortable: Boolean(portableExe || appImagePath),
     };
   }
 
   private resolveTargetInstallPath(info?: AppUpdateInfo | null): string {
+    if (process.platform === 'linux') {
+      const appImagePath = process.env.APPIMAGE || '';
+      if (appImagePath && info?.fileName?.toLowerCase().endsWith('.appimage')) {
+        return appImagePath;
+      }
+      const fileName = info?.fileName || (info?.version ? `advantun-hub_${info.version}_amd64.deb` : 'advantun-hub.deb');
+      return path.join(app.getPath('downloads'), fileName);
+    }
     const portableExe = process.env.PORTABLE_EXECUTABLE_FILE || '';
     if (portableExe) return portableExe;
     const isMsi = Boolean(info?.fileName?.toLowerCase().endsWith('.msi'));
@@ -265,7 +277,15 @@ export class DriveAutoUpdater {
         const assets = Array.isArray(rel.assets) ? rel.assets : [];
 
         // If release includes latest.json asset, read sha256 & metadata from it
-        let manifestMeta: Partial<AppUpdateInfo> | null = null;
+        type PlatformManifestEntry = { fileName?: string; sizeBytes?: number; sha256?: string };
+        type ExtendedManifest = Partial<AppUpdateInfo> & {
+          platforms?: {
+            win32?: PlatformManifestEntry;
+            linuxDeb?: PlatformManifestEntry;
+            linuxAppImage?: PlatformManifestEntry;
+          };
+        };
+        let manifestMeta: ExtendedManifest | null = null;
         const manifestAsset = assets.find((a) => a.name.toLowerCase() === 'latest.json');
         if (manifestAsset?.url) {
           try {
@@ -273,15 +293,41 @@ export class DriveAutoUpdater {
               Authorization: `Bearer ${ghCfg.token}`,
               Accept: 'application/octet-stream',
             });
-            manifestMeta = JSON.parse(mRaw) as Partial<AppUpdateInfo>;
+            manifestMeta = JSON.parse(mRaw) as ExtendedManifest;
           } catch {
             // optional metadata
           }
         }
 
-        const installerAsset =
-          assets.find((a) => a.name.toLowerCase().endsWith('.msi')) ||
-          assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
+        let installerAsset: GitHubReleaseAsset | undefined;
+        let platformMeta: PlatformManifestEntry | undefined;
+        if (process.platform === 'linux') {
+          const isAppImage = Boolean(process.env.APPIMAGE);
+          const appImageAsset = assets.find((a) => a.name.toLowerCase().endsWith('.appimage'));
+          const debAsset = assets.find((a) => a.name.toLowerCase().endsWith('.deb'));
+          if (isAppImage && appImageAsset) {
+            installerAsset = appImageAsset;
+            platformMeta = manifestMeta?.platforms?.linuxAppImage;
+          } else if (debAsset) {
+            installerAsset = debAsset;
+            platformMeta = manifestMeta?.platforms?.linuxDeb;
+          } else if (appImageAsset) {
+            installerAsset = appImageAsset;
+            platformMeta = manifestMeta?.platforms?.linuxAppImage;
+          }
+        } else {
+          installerAsset =
+            assets.find((a) => a.name.toLowerCase().endsWith('.msi')) ||
+            assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
+          platformMeta = manifestMeta?.platforms?.win32;
+        }
+
+        const matchedTopLevelSha =
+          manifestMeta?.sha256 &&
+          (!manifestMeta.fileName ||
+            manifestMeta.fileName.toLowerCase() === (installerAsset?.name || '').toLowerCase())
+            ? manifestMeta.sha256
+            : undefined;
 
         const versionStr = (manifestMeta?.version || rel.tag_name || '').trim().replace(/^v/i, '');
         if (versionStr && installerAsset?.url) {
@@ -291,8 +337,8 @@ export class DriveAutoUpdater {
             fileId: `github:${installerAsset.id}`,
             fileName: installerAsset.name,
             downloadUrl: installerAsset.url,
-            sizeBytes: installerAsset.size || manifestMeta?.sizeBytes,
-            sha256: manifestMeta?.sha256,
+            sizeBytes: installerAsset.size || platformMeta?.sizeBytes || manifestMeta?.sizeBytes,
+            sha256: platformMeta?.sha256 || matchedTopLevelSha,
             notes: manifestMeta?.notes || (rel.body || '').trim() || undefined,
             publishedAt: rel.published_at || manifestMeta?.publishedAt,
           };
@@ -422,8 +468,11 @@ export class DriveAutoUpdater {
     }
 
     this.isDownloading = true;
-    const isMsi = info.fileName.toLowerCase().endsWith('.msi');
-    const ext = isMsi ? 'msi' : 'exe';
+    const lowerName = info.fileName.toLowerCase();
+    const isMsi = lowerName.endsWith('.msi');
+    const isDeb = lowerName.endsWith('.deb');
+    const isAppImage = lowerName.endsWith('.appimage');
+    const ext = isMsi ? 'msi' : isDeb ? 'deb' : isAppImage ? 'AppImage' : 'exe';
     const tempPath = path.join(os.tmpdir(), `AdvantunHub-Update-${info.version}-${Date.now()}.${ext}`);
     this.setState({
       status: 'downloading',
@@ -444,20 +493,24 @@ export class DriveAutoUpdater {
         await this.downloadFileFromDrive(info.downloadUrl, info.fileId, tempPath, info.sizeBytes || 0);
       }
 
-      // Verify binary header: OLE2 Compound File (D0 CF 11 E0) for .msi, or PE ('MZ') for .exe
+      // Verify binary header: OLE2 for .msi, '!<arch>\n' for .deb, ELF for .AppImage, PE ('MZ') for .exe
       const fd = fs.openSync(tempPath, 'r');
-      const header = Buffer.alloc(4);
-      fs.readSync(fd, header, 0, 4, 0);
+      const header = Buffer.alloc(8);
+      fs.readSync(fd, header, 0, 8, 0);
       fs.closeSync(fd);
       const validHeader = isMsi
         ? header[0] === 0xd0 && header[1] === 0xcf && header[2] === 0x11 && header[3] === 0xe0
-        : header[0] === 0x4d && header[1] === 0x5a;
+        : isDeb
+          ? header.toString('ascii', 0, 8) === '!<arch>\n'
+          : isAppImage
+            ? header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46
+            : header[0] === 0x4d && header[1] === 0x5a;
       if (!validHeader) {
         throw new Error(
           tr(
             lang,
-            `El archivo descargado no es un .${ext} válido (verificá que el enlace de Drive sea público).`,
-            `Downloaded file is not a valid .${ext} installer (check Drive public link).`,
+            `El archivo descargado no es un instalador .${ext} válido.`,
+            `Downloaded file is not a valid .${ext} installer.`,
           ),
         );
       }
@@ -639,6 +692,73 @@ export class DriveAutoUpdater {
     }
 
     this.setState({ status: 'installing' });
+
+    if (process.platform === 'linux') {
+      const lowerPath = downloadedPath.toLowerCase();
+      const targetPath = this.resolveTargetInstallPath(info);
+      const appImagePath = process.env.APPIMAGE || '';
+
+      if (lowerPath.endsWith('.appimage') && appImagePath) {
+        const stamp = Date.now();
+        const shPath = path.join(os.tmpdir(), `advantun-apply-update-${stamp}.sh`);
+        const escSh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+        const script = [
+          '#!/bin/sh',
+          `PID=${process.pid}`,
+          'for i in $(seq 1 80); do',
+          '  kill -0 "$PID" 2>/dev/null || break',
+          '  sleep 0.25',
+          'done',
+          'sleep 0.4',
+          `chmod +x ${escSh(downloadedPath)}`,
+          `mv -f ${escSh(downloadedPath)} ${escSh(appImagePath)} || cp -f ${escSh(downloadedPath)} ${escSh(appImagePath)}`,
+          `chmod +x ${escSh(appImagePath)}`,
+          `nohup ${escSh(appImagePath)} >/dev/null 2>&1 &`,
+          `rm -f ${escSh(shPath)}`,
+        ].join('\n');
+        fs.writeFileSync(shPath, script, { encoding: 'utf-8', mode: 0o755 });
+        const child = spawn('/bin/sh', [shPath], { detached: true, stdio: 'ignore' });
+        child.unref();
+        this.onBeforeQuit();
+        setTimeout(() => app.exit(0), 220);
+        return { ok: true };
+      }
+
+      try {
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        if (downloadedPath !== targetPath) {
+          fs.copyFileSync(downloadedPath, targetPath);
+          try {
+            fs.unlinkSync(downloadedPath);
+          } catch {}
+        }
+        if (lowerPath.endsWith('.appimage')) {
+          fs.chmodSync(targetPath, 0o755);
+        }
+        const openErr = await shell.openPath(targetPath);
+        if (openErr) {
+          shell.showItemInFolder(targetPath);
+        }
+        this.setState({ status: 'downloaded', downloadedPath: targetPath, targetInstallPath: targetPath });
+        this.onToast({
+          id: `app-update-linux-${Date.now()}`,
+          type: 'info',
+          title: tr(lang, `Instalador Linux listo (v${info.version})`, `Linux installer ready (v${info.version})`),
+          message: lowerPath.endsWith('.deb')
+            ? tr(
+                lang,
+                `Guardado en ${targetPath}. Instalalo desde el instalador gráfico o con: sudo apt install "${targetPath}"`,
+                `Saved to ${targetPath}. Install via Software Center or run: sudo apt install "${targetPath}"`,
+              )
+            : tr(lang, `Guardado y listo para ejecutar: ${targetPath}`, `Saved and ready to run: ${targetPath}`),
+        });
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setState({ status: 'error', error: msg });
+        return { ok: false, error: msg };
+      }
+    }
 
     const isMsi = downloadedPath.toLowerCase().endsWith('.msi');
     const currentExe = app.getPath('exe');

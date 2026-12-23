@@ -23,6 +23,7 @@ function firstExisting(candidates: string[]): string {
  */
 export function detectNativeOutlookPath(customPath?: string): string {
   if (customPath && fs.existsSync(customPath)) return customPath;
+  if (process.platform !== 'win32') return '';
 
   const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
@@ -92,6 +93,8 @@ export function detectNativeOutlookPath(customPath?: string): string {
  * 4. Microsoft Store MSIX package via Get-AppxPackage (*WhatsApp*)
  */
 export function detectWhatsAppPath(): { path: string; source: string } | null {
+  if (process.platform !== 'win32') return null;
+
   const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const localAppData = process.env['LOCALAPPDATA'] || path.join(os.homedir(), 'AppData', 'Local');
@@ -174,6 +177,7 @@ export function isShellAppsFolderUri(targetPath?: string | null): boolean {
  * so Windows 10/11 can launch it cleanly without EACCES / MSIX package identity errors.
  */
 export function resolveWindowsAppsExeToShellUri(exePath: string): string | null {
+  if (process.platform !== 'win32') return null;
   const trimmed = (exePath || '').trim();
   if (!/\\Program Files\\WindowsApps\\/i.test(trimmed)) return null;
   try {
@@ -207,6 +211,7 @@ export function resolveWindowsAppsExeToShellUri(exePath: string): string | null 
 }
 
 export function detectGoogleDriveDesktopExe(): string {
+  if (process.platform !== 'win32') return '';
   const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const baseDirs = [
@@ -237,7 +242,7 @@ export function detectGoogleDriveDesktopExe(): string {
 
 /**
  * Auto-detects Google Drive for Desktop mounted drives (e.g. G:\Mi unidad, G:\My Drive, Shared Drives)
- * or a user-selected custom local Drive folder.
+ * or Linux GVFS / local Google Drive folders, or a user-selected custom local Drive folder.
  */
 export function detectLocalGoogleDrive(customRoot?: string): LocalDriveRootInfo {
   const driveAppPath = detectGoogleDriveDesktopExe() || undefined;
@@ -261,32 +266,51 @@ export function detectLocalGoogleDrive(customRoot?: string): LocalDriveRootInfo 
     pushRoot(customRoot, `${path.basename(customRoot) || customRoot} (Personalizada)`);
   }
 
-  // Scan drive letters D: through Z: for Google Drive for Desktop mounts
-  const letters = 'GHIJKLMNOPQRSTUVWXYZDEF'.split('');
-  const myDriveNames = ['Mi unidad', 'My Drive', 'Meu Drive'];
-  const sharedNames = ['Unidades compartidas', 'Shared drives', 'Drives compartilhados'];
+  if (process.platform === 'win32') {
+    // Scan drive letters D: through Z: for Google Drive for Desktop mounts
+    const letters = 'GHIJKLMNOPQRSTUVWXYZDEF'.split('');
+    const myDriveNames = ['Mi unidad', 'My Drive', 'Meu Drive'];
+    const sharedNames = ['Unidades compartidas', 'Shared drives', 'Drives compartilhados'];
 
-  for (const letter of letters) {
-    const root = `${letter}:\\`;
+    for (const letter of letters) {
+      const root = `${letter}:\\`;
+      try {
+        if (!fs.existsSync(root)) continue;
+        let matched = false;
+        for (const name of myDriveNames) {
+          const full = path.join(root, name);
+          if (fs.existsSync(full)) {
+            pushRoot(full, `${letter}:\\${name}`);
+            matched = true;
+          }
+        }
+        for (const name of sharedNames) {
+          const full = path.join(root, name);
+          if (fs.existsSync(full)) {
+            pushRoot(full, `${letter}:\\${name}`);
+            matched = true;
+          }
+        }
+        if (matched) {
+          pushRoot(root, `Google Drive (${letter}:\\)`);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } else if (process.platform === 'linux') {
+    // Check GNOME Online Accounts GVFS mounts (/run/user/<uid>/gvfs/google-drive:...)
     try {
-      if (!fs.existsSync(root)) continue;
-      let matched = false;
-      for (const name of myDriveNames) {
-        const full = path.join(root, name);
-        if (fs.existsSync(full)) {
-          pushRoot(full, `${letter}:\\${name}`);
-          matched = true;
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      if (uid !== null) {
+        const gvfsDir = `/run/user/${uid}/gvfs`;
+        if (fs.existsSync(gvfsDir)) {
+          for (const entry of fs.readdirSync(gvfsDir)) {
+            if (entry.startsWith('google-drive:')) {
+              pushRoot(path.join(gvfsDir, entry), `Google Drive (${entry})`);
+            }
+          }
         }
-      }
-      for (const name of sharedNames) {
-        const full = path.join(root, name);
-        if (fs.existsSync(full)) {
-          pushRoot(full, `${letter}:\\${name}`);
-          matched = true;
-        }
-      }
-      if (matched) {
-        pushRoot(root, `Google Drive (${letter}:\\)`);
       }
     } catch {
       // ignore

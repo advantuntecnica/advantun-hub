@@ -21,12 +21,54 @@ export function isProcessPidAlive(pid: number | null | undefined): boolean {
   }
 }
 
+function findWineBinary(): string {
+  const candidates = [
+    process.env['ADVANTUN_WINE_BIN'] || '',
+    '/usr/bin/wine',
+    '/usr/local/bin/wine',
+    '/opt/wine-stable/bin/wine',
+    '/usr/bin/wine64',
+    '/usr/local/bin/wine64',
+  ];
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c)) return c;
+    } catch {
+      // ignore
+    }
+  }
+  for (const cmd of ['wine', 'wine64']) {
+    try {
+      const resolved = execFileSync('which', [cmd], { encoding: 'utf-8', timeout: 2000 }).trim();
+      if (resolved && fs.existsSync(resolved)) return resolved;
+    } catch {
+      // ignore
+    }
+  }
+  return '';
+}
+
 /**
- * Busca si ya existe un proceso con el mismo ejecutable (p. ej. dude.exe) corriendo en Windows.
+ * Busca si ya existe un proceso con el mismo ejecutable (p. ej. dude.exe) corriendo en Windows o Linux.
  */
 export function findRunningExePid(exePathOrName: string): number | null {
   const base = path.basename(exePathOrName || '').trim();
   if (!base) return null;
+  if (process.platform !== 'win32') {
+    try {
+      const out = execFileSync('pgrep', ['-f', base], {
+        encoding: 'utf-8',
+        timeout: 2500,
+      });
+      for (const line of out.split(/\r?\n/)) {
+        const pid = Number(line.trim());
+        if (pid > 0 && pid !== process.pid) return pid;
+      }
+    } catch {
+      // pgrep exits 1 when no process matches
+    }
+    return null;
+  }
   try {
     const out = execFileSync('tasklist', ['/FI', `IMAGENAME eq ${base}`, '/FO', 'CSV', '/NH'], {
       encoding: 'utf-8',
@@ -47,10 +89,48 @@ export function findRunningExePid(exePathOrName: string): number | null {
 }
 
 /**
- * Trae al frente la ventana principal de un proceso externo en Windows (SetForegroundWindow + ShowWindow).
+ * Trae al frente la ventana principal de un proceso externo (Win32 en Windows, wmctrl/xdotool en Linux).
  */
 export function focusExternalProcessByPid(pid: number): boolean {
   if (!pid || pid <= 0) return false;
+  if (process.platform !== 'win32') {
+    try {
+      const out = execFileSync('wmctrl', ['-lp'], { encoding: 'utf-8', timeout: 2000 });
+      for (const line of out.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 3 && Number(parts[2]) === pid) {
+          const child = spawn('wmctrl', ['-i', '-a', parts[0]], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          child.unref();
+          return true;
+        }
+      }
+    } catch {
+      // wmctrl optional
+    }
+    try {
+      const wid = execFileSync('xdotool', ['search', '--pid', String(pid)], {
+        encoding: 'utf-8',
+        timeout: 2000,
+      })
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean);
+      if (wid) {
+        const child = spawn('xdotool', ['windowactivate', wid], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+        return true;
+      }
+    } catch {
+      // xdotool optional
+    }
+    return false;
+  }
   try {
     const psScript = `
 Add-Type @"
@@ -177,19 +257,20 @@ export function launchLocalTool(
       ok: false,
       error: tr(
         lang,
-        `No hay ruta configurada para "${tool.name}". Configura el ejecutable (.exe) en Ajustes.`,
-        `No path is configured for "${tool.name}". Configure the executable (.exe) in Settings.`,
+        `No hay ruta configurada para "${tool.name}". Configura el ejecutable en Ajustes.`,
+        `No path is configured for "${tool.name}". Configure the executable in Settings.`,
       ),
     };
   }
 
-  if (/\\Program Files\\WindowsApps\\/i.test(exePath)) {
+  const isWin = process.platform === 'win32';
+  if (isWin && /\\Program Files\\WindowsApps\\/i.test(exePath)) {
     const resolved = resolveWindowsAppsExeToShellUri(exePath);
     if (resolved) exePath = resolved;
   }
 
-  const isShellAppsFolder = /^shell:AppsFolder\\/i.test(exePath);
-  const isWindowsAppsAlias = /\\Microsoft\\WindowsApps\\[^\\]+\.exe$/i.test(exePath);
+  const isShellAppsFolder = isWin && /^shell:AppsFolder\\/i.test(exePath);
+  const isWindowsAppsAlias = isWin && /\\Microsoft\\WindowsApps\\[^\\]+\.exe$/i.test(exePath);
 
   if (!isShellAppsFolder && !fs.existsSync(exePath)) {
     return {
@@ -203,6 +284,37 @@ export function launchLocalTool(
   }
 
   const args = buildToolArgs(tool, req);
+
+  if (!isWin && exePath.toLowerCase().endsWith('.exe')) {
+    const wineBin = findWineBinary();
+    if (!wineBin) {
+      return {
+        ok: false,
+        error: tr(
+          lang,
+          `"${tool.name}" es una aplicación Windows (.exe) y requiere Wine en Linux. Instálalo con: sudo apt install wine`,
+          `"${tool.name}" is a Windows executable (.exe) and requires Wine on Linux. Install it with: sudo apt install wine`,
+        ),
+      };
+    }
+    try {
+      const child = spawn(wineBin, [exePath, ...args], {
+        cwd: path.dirname(exePath),
+        detached: true,
+        stdio: 'ignore',
+        shell: false,
+      });
+      child.unref();
+      const launchedCommand = [path.basename(wineBin), path.basename(exePath), ...args].join(' ');
+      return { ok: true, launchedCommand, embedded: false, pid: child.pid };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error: tr(lang, `Error al abrir "${tool.name}" con Wine: ${message}`, `Error opening "${tool.name}" with Wine: ${message}`),
+      };
+    }
+  }
 
   try {
     const child = isShellAppsFolder

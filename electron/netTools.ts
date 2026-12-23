@@ -1,6 +1,7 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, spawn } from 'child_process';
 import dns from 'dns';
 import fs from 'fs';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import readline from 'readline';
@@ -449,6 +450,7 @@ export class NetToolsManager {
   private onEvent: (ev: NetToolsEvent) => void;
   private getLang: () => AppLanguage;
   private jobCounter = 0;
+  private linuxJobs = new Map<string, { cancelled: boolean; child?: ChildProcess }>();
 
   constructor(onEvent: (ev: NetToolsEvent) => void, getLang?: () => AppLanguage) {
     this.onEvent = onEvent;
@@ -528,8 +530,440 @@ export class NetToolsManager {
     return `${prefix}-${Date.now()}-${this.jobCounter}`;
   }
 
+  private parsePortsCsv(portsCsv: string): number[] {
+    const out = new Set<number>();
+    for (const raw of (portsCsv || '').split(/[,\s;]+/)) {
+      const token = raw.trim();
+      if (!token) continue;
+      const range = /^(\d+)-(\d+)$/.exec(token);
+      if (range) {
+        const a = Math.max(1, Math.min(65535, Number(range[1])));
+        const b = Math.max(1, Math.min(65535, Number(range[2])));
+        for (let p = Math.min(a, b); p <= Math.max(a, b) && out.size < 4096; p++) {
+          out.add(p);
+        }
+      } else {
+        const n = Number(token);
+        if (Number.isInteger(n) && n >= 1 && n <= 65535) out.add(n);
+      }
+    }
+    return Array.from(out).sort((a, b) => a - b);
+  }
+
+  private probeTcpPort(
+    host: string,
+    port: number,
+    timeoutMs: number,
+    grabBanner: boolean,
+  ): Promise<{ state: 'open' | 'closed' | 'timeout'; rttMs: number; banner: string }> {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const sock = new net.Socket();
+      let settled = false;
+      let banner = '';
+      const finish = (state: 'open' | 'closed' | 'timeout') => {
+        if (settled) return;
+        settled = true;
+        try {
+          sock.destroy();
+        } catch {}
+        resolve({ state, rttMs: Math.max(1, Date.now() - start), banner: banner.trim().slice(0, 120) });
+      };
+
+      sock.setTimeout(timeoutMs);
+      sock.on('timeout', () => finish('timeout'));
+      sock.on('error', (err: NodeJS.ErrnoException) => {
+        if (err?.code === 'ECONNREFUSED') finish('closed');
+        else finish('timeout');
+      });
+      sock.connect(port, host, () => {
+        if (!grabBanner) {
+          finish('open');
+          return;
+        }
+        const bannerTimer = setTimeout(() => finish('open'), Math.min(500, timeoutMs));
+        sock.once('data', (chunk) => {
+          clearTimeout(bannerTimer);
+          banner = chunk.toString('utf-8').replace(/[\r\n\x00-\x1f]+/g, ' ');
+          finish('open');
+        });
+      });
+    });
+  }
+
+  private readLinuxArpTable(): Map<string, string> {
+    const map = new Map<string, string>();
+    try {
+      const raw = fs.readFileSync('/proc/net/arp', 'utf-8');
+      for (const line of raw.split(/\r?\n/).slice(1)) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length >= 4 && cols[3] && cols[3] !== '00:00:00:00:00:00') {
+          map.set(cols[0], cols[3].toUpperCase());
+        }
+      }
+    } catch {
+      // ignore if /proc/net/arp unavailable
+    }
+    return map;
+  }
+
+  private runLinuxPing(jobId: string, req: PingRequest): void {
+    const state: { cancelled: boolean; child?: ChildProcess } = { cancelled: false };
+    this.linuxJobs.set(jobId, state);
+
+    const target = san(req.target);
+    const count = Math.max(0, Math.round(req.count || 0));
+    const intervalSec = Math.max(0.2, Math.round(req.intervalMs || 1000) / 1000);
+    const timeoutSec = Math.max(1, Math.ceil((req.timeoutMs || 2000) / 1000));
+    const size = Math.max(0, Math.min(65500, Math.round(req.size ?? 32)));
+    const ttl = Math.max(1, Math.min(255, Math.round(req.ttl || 128)));
+
+    const args: string[] = ['-n', '-i', String(intervalSec), '-W', String(timeoutSec), '-s', String(size), '-t', String(ttl)];
+    if (count > 0) args.push('-c', String(count));
+    if (req.dontFragment) args.push('-M', 'do');
+    if (req.ipVersion === '4') args.push('-4');
+    else if (req.ipVersion === '6') args.push('-6');
+    if (req.sourceAddress?.trim()) args.push('-I', san(req.sourceAddress));
+    args.push(target);
+
+    const child = spawn('ping', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    state.child = child;
+
+    let started = false;
+    let resolvedIp = target;
+    let seq = 0;
+    let sent = 0;
+    let received = 0;
+    const rtts: number[] = [];
+
+    const emitStart = (ip: string, host: string) => {
+      if (started) return;
+      started = true;
+      resolvedIp = ip || target;
+      this.onEvent({ kind: 'ping-start', jobId, resolvedIp, hostname: host || target, size });
+    };
+
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      if (state.cancelled) return;
+      const hdr = /^PING\s+([^\s]+)\s+\(([^)]+)\)/.exec(line);
+      if (hdr) {
+        emitStart(hdr[2], hdr[1]);
+        return;
+      }
+      const reply = /(\d+)\s+bytes\s+from\s+([^\s:]+):.*icmp_seq=(\d+)\s+ttl=(\d+)\s+time=([\d.]+)/i.exec(line);
+      if (reply) {
+        emitStart(reply[2], target);
+        seq = Number(reply[3]) || seq + 1;
+        sent = Math.max(sent + 1, seq);
+        received += 1;
+        const rtt = Number(reply[5]) || 0;
+        rtts.push(rtt);
+        this.onEvent({
+          kind: 'ping-reply',
+          jobId,
+          seq,
+          ok: true,
+          replyIp: reply[2],
+          bytes: Number(reply[1]) || size,
+          rttMs: rtt,
+          ttl: Number(reply[4]) || 0,
+          statusCode: 0,
+          statusText: 'OK',
+          timestamp: Date.now(),
+        });
+        return;
+      }
+      if (/no answer yet|100% packet loss|unreachable|timed out/i.test(line)) {
+        emitStart(resolvedIp, target);
+        seq += 1;
+        sent += 1;
+        this.onEvent({
+          kind: 'ping-reply',
+          jobId,
+          seq,
+          ok: false,
+          replyIp: resolvedIp,
+          bytes: 0,
+          rttMs: 0,
+          ttl: 0,
+          statusCode: 11010,
+          statusText: line.trim(),
+          timestamp: Date.now(),
+        });
+      }
+    });
+
+    let errText = '';
+    child.stderr?.on('data', (c) => {
+      errText += String(c);
+    });
+    child.on('error', (err) => {
+      this.linuxJobs.delete(jobId);
+      this.onEvent({ kind: 'ping-error', jobId, message: err.message });
+    });
+    child.on('close', () => {
+      this.linuxJobs.delete(jobId);
+      if (!started && errText.trim()) {
+        this.onEvent({ kind: 'ping-error', jobId, message: errText.trim() });
+        return;
+      }
+      const minMs = rtts.length ? Math.min(...rtts) : 0;
+      const maxMs = rtts.length ? Math.max(...rtts) : 0;
+      const avgMs = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length : 0;
+      let jitterSum = 0;
+      for (let i = 1; i < rtts.length; i++) jitterSum += Math.abs(rtts[i] - rtts[i - 1]);
+      const jitterMs = rtts.length > 1 ? jitterSum / (rtts.length - 1) : 0;
+      const finalSent = Math.max(sent, count > 0 && !state.cancelled ? count : received);
+      this.onEvent({
+        kind: 'ping-done',
+        jobId,
+        sent: finalSent,
+        received,
+        lost: Math.max(0, finalSent - received),
+        minMs: Math.round(minMs * 100) / 100,
+        avgMs: Math.round(avgMs * 100) / 100,
+        maxMs: Math.round(maxMs * 100) / 100,
+        jitterMs: Math.round(jitterMs * 100) / 100,
+      });
+    });
+  }
+
+  private runLinuxTracert(jobId: string, req: TracertRequest): void {
+    const state: { cancelled: boolean; child?: ChildProcess } = { cancelled: false };
+    this.linuxJobs.set(jobId, state);
+
+    const target = san(req.target);
+    const maxHops = Math.max(1, Math.min(64, Math.round(req.maxHops || 30)));
+    const probes = Math.max(1, Math.min(6, Math.round(req.probesPerHop || 3)));
+    const timeoutSec = Math.max(1, Math.ceil((req.timeoutMs || 1500) / 1000));
+
+    const tryTraceroute = (cmd: string, args: string[], fallback?: () => void) => {
+      const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      state.child = child;
+      let started = false;
+      let resolvedIp = target;
+      let lastHop = 0;
+      let reached = false;
+      let errored = false;
+
+      child.on('error', () => {
+        errored = true;
+        if (fallback) {
+          fallback();
+        } else {
+          this.linuxJobs.delete(jobId);
+          this.onEvent({
+            kind: 'trace-error',
+            jobId,
+            message: tr(this.getLang(), 'No se encontró traceroute ni tracepath en el sistema.', 'Neither traceroute nor tracepath was found on this system.'),
+          });
+        }
+      });
+
+      const rl = readline.createInterface({ input: child.stdout });
+      rl.on('line', (line) => {
+        if (state.cancelled) return;
+        const hdr = /^traceroute\s+to\s+([^\s]+)\s+\(([^)]+)\)/i.exec(line);
+        if (hdr) {
+          started = true;
+          resolvedIp = hdr[2];
+          this.onEvent({ kind: 'trace-start', jobId, resolvedIp, hostname: hdr[1], maxHops });
+          return;
+        }
+        const hopMatch = /^\s*(\d+)[:\s]+(.+)$/.exec(line);
+        if (!hopMatch) return;
+        if (!started) {
+          started = true;
+          this.onEvent({ kind: 'trace-start', jobId, resolvedIp, hostname: target, maxHops });
+        }
+        const hop = Number(hopMatch[1]) || 0;
+        if (hop <= 0) return;
+        lastHop = Math.max(lastHop, hop);
+        const body = hopMatch[2].trim();
+        const ipMatch = /\b(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]+:[0-9a-f:]+)\b/i.exec(body);
+        const rttMatch = /([\d.]+)\s*ms/i.exec(body);
+        const replyIp = ipMatch ? ipMatch[1] : '';
+        const ok = Boolean(replyIp && rttMatch);
+        if (replyIp && replyIp === resolvedIp) reached = true;
+        this.onEvent({
+          kind: 'trace-probe',
+          jobId,
+          hop,
+          probeIdx: 0,
+          ok,
+          reached: Boolean(replyIp && replyIp === resolvedIp),
+          replyIp,
+          rttMs: rttMatch ? Number(rttMatch[1]) : 0,
+          statusCode: ok ? 0 : 11010,
+          statusText: ok ? 'OK' : 'Timeout',
+        });
+      });
+
+      child.on('close', () => {
+        if (errored) return;
+        this.linuxJobs.delete(jobId);
+        if (!started) {
+          this.onEvent({ kind: 'trace-start', jobId, resolvedIp, hostname: target, maxHops });
+        }
+        this.onEvent({ kind: 'trace-done', jobId, reached, totalHops: lastHop });
+      });
+    };
+
+    const trArgs = ['-n', '-m', String(maxHops), '-q', String(probes), '-w', String(timeoutSec), target];
+    tryTraceroute('traceroute', trArgs, () => {
+      tryTraceroute('tracepath', ['-n', '-m', String(maxHops), target]);
+    });
+  }
+
+  private runLinuxPortScan(jobId: string, req: PortScanRequest): void {
+    const state = { cancelled: false };
+    this.linuxJobs.set(jobId, state);
+
+    void (async () => {
+      const target = san(req.target);
+      const ports = this.parsePortsCsv(req.portsCsv);
+      const timeoutMs = Math.max(100, Math.round(req.timeoutMs || 1200));
+      const startedAt = Date.now();
+      let resolvedIp = target;
+      try {
+        const res = await dns.promises.lookup(target);
+        resolvedIp = res.address;
+      } catch {
+        // use raw target
+      }
+
+      this.onEvent({ kind: 'port-start', jobId, resolvedIp, totalPorts: ports.length });
+      let openCount = 0;
+      const concurrency = 48;
+      let idx = 0;
+
+      const worker = async () => {
+        while (!state.cancelled && idx < ports.length) {
+          const port = ports[idx++];
+          const r = await this.probeTcpPort(resolvedIp, port, timeoutMs, Boolean(req.grabBanner));
+          if (state.cancelled) return;
+          if (r.state === 'open') openCount += 1;
+          this.onEvent({
+            kind: 'port-result',
+            jobId,
+            port,
+            state: r.state,
+            rttMs: r.rttMs,
+            service: WELL_KNOWN_PORTS[port] || '',
+            banner: r.banner,
+          });
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, ports.length)) }, () => worker()));
+      this.linuxJobs.delete(jobId);
+      this.onEvent({
+        kind: 'port-done',
+        jobId,
+        openCount,
+        totalPorts: ports.length,
+        elapsedMs: Date.now() - startedAt,
+      });
+    })();
+  }
+
+  private runLinuxIpScan(jobId: string, req: IpScanRequest): void {
+    const state = { cancelled: false };
+    this.linuxJobs.set(jobId, state);
+
+    void (async () => {
+      const startNum = ipv4ToUint(san(req.startIp));
+      const endNum = ipv4ToUint(san(req.endIp));
+      if (startNum === null || endNum === null) {
+        this.linuxJobs.delete(jobId);
+        this.onEvent({ kind: 'scan-error', jobId, message: tr(this.getLang(), 'Rango IPv4 inválido.', 'Invalid IPv4 range.') });
+        return;
+      }
+      const lo = Math.min(startNum, endNum);
+      const hi = Math.max(startNum, endNum);
+      const total = Math.min(4096, hi - lo + 1);
+      const startedAt = Date.now();
+      const ports = this.parsePortsCsv(req.portsCsv || '');
+      const timeoutSec = Math.max(1, Math.ceil((req.timeoutMs || 600) / 1000));
+      const portTimeoutMs = Math.max(80, Math.round(req.portTimeoutMs || 350));
+      const pingCount = Math.max(1, Math.min(4, Math.round(req.pingCount || 1)));
+
+      this.onEvent({ kind: 'scan-start', jobId, totalHosts: total, startIp: uintToIpv4(lo), endIp: uintToIpv4(lo + total - 1) });
+
+      let scanned = 0;
+      let aliveCount = 0;
+      let cursor = 0;
+      const concurrency = Math.max(1, Math.min(64, Math.round(req.threads || 32)));
+
+      const pingHost = (ip: string): Promise<{ alive: boolean; rttMs: number; ttl: number }> =>
+        new Promise((resolve) => {
+          execFile('ping', ['-n', '-c', String(pingCount), '-W', String(timeoutSec), ip], { timeout: (timeoutSec + 2) * 1000 }, (err, stdout) => {
+            if (err || !stdout) {
+              resolve({ alive: false, rttMs: -1, ttl: 0 });
+              return;
+            }
+            const m = /ttl=(\d+)\s+time=([\d.]+)/i.exec(stdout);
+            resolve({ alive: true, rttMs: m ? Number(m[2]) : 1, ttl: m ? Number(m[1]) : 0 });
+          });
+        });
+
+      const worker = async () => {
+        while (!state.cancelled && cursor < total) {
+          const ip = uintToIpv4((lo + cursor++) >>> 0);
+          const pingRes = await pingHost(ip);
+          if (state.cancelled) return;
+          const openPorts: number[] = [];
+          if (ports.length > 0 && (pingRes.alive || req.scanDeadPorts)) {
+            for (const p of ports) {
+              if (state.cancelled) return;
+              const pr = await this.probeTcpPort(ip, p, portTimeoutMs, false);
+              if (pr.state === 'open') openPorts.push(p);
+            }
+          }
+          const alive = pingRes.alive || openPorts.length > 0;
+          let hostname = '';
+          if (alive && req.resolveHostnames) {
+            try {
+              const names = await dns.promises.reverse(ip);
+              hostname = names[0] || '';
+            } catch {}
+          }
+          const mac = alive && req.fetchMac ? this.readLinuxArpTable().get(ip) || '' : '';
+          scanned += 1;
+          if (alive) aliveCount += 1;
+
+          if (alive || !req.aliveOnlyEmit) {
+            this.onEvent({
+              kind: 'scan-host',
+              jobId,
+              ip,
+              alive,
+              rttMs: pingRes.rttMs,
+              ttl: pingRes.ttl,
+              hostname,
+              mac,
+              vendor: lookupMacVendor(mac),
+              openPorts,
+              packets: pingRes.alive ? `${pingCount}/${pingCount}` : `0/${pingCount}`,
+            });
+          }
+          this.onEvent({ kind: 'scan-progress', jobId, scanned, total, aliveCount });
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
+      this.linuxJobs.delete(jobId);
+      this.onEvent({ kind: 'scan-done', jobId, scanned, total, aliveCount, elapsedMs: Date.now() - startedAt });
+    })();
+  }
+
   public startPing(req: PingRequest): { ok: boolean; jobId?: string; error?: string } {
     const jobId = this.nextJobId('ping', req.jobId);
+    if (process.platform !== 'win32') {
+      this.runLinuxPing(jobId, req);
+      return { ok: true, jobId };
+    }
     const cmd = [
       'PING',
       jobId,
@@ -551,6 +985,10 @@ export class NetToolsManager {
 
   public startTracert(req: TracertRequest): { ok: boolean; jobId?: string; error?: string } {
     const jobId = this.nextJobId('trace', req.jobId);
+    if (process.platform !== 'win32') {
+      this.runLinuxTracert(jobId, req);
+      return { ok: true, jobId };
+    }
     const cmd = [
       'TRACERT',
       jobId,
@@ -570,6 +1008,10 @@ export class NetToolsManager {
 
   public startIpScan(req: IpScanRequest): { ok: boolean; jobId?: string; error?: string } {
     const jobId = this.nextJobId('scan', req.jobId);
+    if (process.platform !== 'win32') {
+      this.runLinuxIpScan(jobId, req);
+      return { ok: true, jobId };
+    }
     const cmd = [
       'IPSCAN',
       jobId,
@@ -594,6 +1036,10 @@ export class NetToolsManager {
 
   public startPortScan(req: PortScanRequest): { ok: boolean; jobId?: string; error?: string } {
     const jobId = this.nextJobId('port', req.jobId);
+    if (process.platform !== 'win32') {
+      this.runLinuxPortScan(jobId, req);
+      return { ok: true, jobId };
+    }
     const cmd = [
       'PORTSCAN',
       jobId,
@@ -610,12 +1056,28 @@ export class NetToolsManager {
 
   public stopJob(jobId: string): void {
     if (!jobId) return;
+    const lx = this.linuxJobs.get(jobId);
+    if (lx) {
+      lx.cancelled = true;
+      try {
+        if (lx.child && !lx.child.killed) lx.child.kill('SIGTERM');
+      } catch {}
+      this.linuxJobs.delete(jobId);
+      return;
+    }
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
       this.sendCommand(`STOP|${san(jobId)}`);
     }
   }
 
   public dispose(): void {
+    for (const [id, lx] of this.linuxJobs.entries()) {
+      lx.cancelled = true;
+      try {
+        if (lx.child && !lx.child.killed) lx.child.kill('SIGTERM');
+      } catch {}
+      this.linuxJobs.delete(id);
+    }
     if (this.proc && !this.proc.killed) {
       try {
         this.proc.stdin?.write('QUIT\n');

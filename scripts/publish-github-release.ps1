@@ -43,10 +43,13 @@ if ($newVersion -ne $pkg.version) {
 Copy-Item -LiteralPath $localUpdaterCfg -Destination $bundledUpdaterCfg -Force
 
 if (-not $SkipBuild) {
+  Write-Host "Preparando herramientas embebidas (The Dude 7.14.3, WinBox 3/4, PuTTY)..." -ForegroundColor Cyan
+  node scripts/prepare-bundled-tools.mjs --platform win32
+  if ($LASTEXITCODE -ne 0) { throw "prepare-bundled-tools.mjs failed with exit code $LASTEXITCODE" }
   Write-Host "Compilando y empaquetando Advantun Hub v$newVersion..." -ForegroundColor Cyan
   npm run build
   if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
-  npx electron-builder --config.electronDist="node_modules/electron/dist"
+  npx electron-builder --win --config.electronDist="node_modules/electron/dist"
   if ($LASTEXITCODE -ne 0) { throw "electron-builder failed with exit code $LASTEXITCODE" }
 }
 
@@ -61,7 +64,43 @@ $shortVer = if ($parts[2] -eq 0) { "$($parts[0]).$($parts[1])" } else { "$($part
 $tag = "v$newVersion"
 $releaseNotes = if ($Notes) { $Notes } else { "Advantun Hub v$shortVer." }
 
-# Create latest.json sidecar with SHA-256 for integrity verification
+$manifestDir = Join-Path $env:TEMP "advantun-manifest-$newVersion"
+New-Item -ItemType Directory -Path $manifestDir -Force | Out-Null
+$manifestPath = Join-Path $manifestDir "latest.json"
+$existingManifestPath = Join-Path $manifestDir "existing-latest.json"
+
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$null = (& gh release view $tag 2>&1)
+$releaseExists = ($LASTEXITCODE -eq 0)
+if ($releaseExists) {
+  $null = (& gh release download $tag -p "latest.json" -O $existingManifestPath 2>&1)
+}
+$ErrorActionPreference = $prevPref
+
+$platforms = [ordered]@{
+  win32 = [ordered]@{
+    fileName  = $msiInfo.Name
+    sizeBytes = [int64]$msiInfo.Length
+    sha256    = $sha256
+  }
+}
+if (Test-Path $existingManifestPath) {
+  try {
+    $prevManifest = Get-Content $existingManifestPath -Raw | ConvertFrom-Json
+    if ($prevManifest.platforms) {
+      foreach ($prop in $prevManifest.platforms.PSObject.Properties) {
+        if ($prop.Name -ne 'win32') {
+          $platforms[$prop.Name] = $prop.Value
+        }
+      }
+    }
+  } catch {
+    # ignore invalid prior manifest
+  }
+}
+
+# Create latest.json sidecar with SHA-256 for integrity verification (keeps backwards compatibility + platforms map)
 $manifestObj = [ordered]@{
   version      = $newVersion
   shortVersion = $shortVer
@@ -70,9 +109,9 @@ $manifestObj = [ordered]@{
   sha256       = $sha256
   notes        = $releaseNotes
   publishedAt  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+  platforms    = $platforms
 }
-$manifestPath = Join-Path $env:TEMP "latest-$newVersion.json"
-[System.IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 4), $utf8NoBom)
+[System.IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 5), $utf8NoBom)
 
 # Commit & push source changes (secrets are git-ignored)
 $gitStatus = git status --porcelain
@@ -84,21 +123,15 @@ if ($gitStatus) {
 
 # Create or replace GitHub Release on the private repository
 Write-Host "Publicando release $tag en GitHub privado..." -ForegroundColor Cyan
-$prevPref = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-$null = (& gh release view $tag 2>&1)
-$releaseExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevPref
-
 if ($releaseExists) {
-  gh release upload $tag $msiPath "$manifestPath#latest.json" --clobber
+  gh release upload $tag $msiPath $manifestPath --clobber
   gh release edit $tag --title "Advantun Hub $tag" --notes $releaseNotes
 } else {
-  gh release create $tag $msiPath "$manifestPath#latest.json" --title "Advantun Hub $tag" --notes $releaseNotes --latest
+  gh release create $tag $msiPath $manifestPath --title "Advantun Hub $tag" --notes $releaseNotes --latest
 }
 if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }
 
-Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $manifestDir -Recurse -Force -ErrorAction SilentlyContinue
 
 $releaseUrl = (gh release view $tag --json url --jq .url).Trim()
 Write-Host ""

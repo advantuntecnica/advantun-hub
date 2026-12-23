@@ -82,6 +82,9 @@ export class EmbedManager {
   }
 
   private ensureHost(): boolean {
+    if (process.platform !== 'win32') {
+      return false;
+    }
     if (this.hostProc && !this.hostProc.killed && this.hostProc.exitCode === null) {
       return true;
     }
@@ -405,8 +408,8 @@ export class EmbedManager {
         ok: false,
         error: tr(
           lang,
-          'No se encontró Microsoft Edge, Brave ni Google Chrome instalados en Windows. Instala alguno para usar Google Workspace integrado.',
-          'Microsoft Edge, Brave, or Google Chrome were not found on Windows. Install one to use embedded Google Workspace.',
+          'No se encontró Microsoft Edge, Brave ni Google Chrome/Chromium instalados en el sistema. Instala alguno para usar Google Workspace.',
+          'Microsoft Edge, Brave, or Google Chrome/Chromium were not found on this system. Install one to use Google Workspace.',
         ),
       };
     }
@@ -433,8 +436,8 @@ export class EmbedManager {
       helper.unref();
     };
 
-    // 1. Explicit external window requested (Shift+Click)
-    if (opts.external) {
+    // 1. Explicit external window requested (Shift+Click) or non-Windows platform (no Win32 EmbedHost)
+    if (opts.external || process.platform !== 'win32') {
       try {
         spawnTabInProfile(targetUrl, true);
         return { ok: true, browserName: info.name };

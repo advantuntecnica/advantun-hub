@@ -1,7 +1,8 @@
 {
   "name": "advantun-hub",
-  "version": "1.7.1",
-  "description": "Advantun Hub - Centro de trabajo unificado para Windows 11",
+  "version": "1.8.0",
+  "desktopName": "advantun-hub.desktop",
+  "description": "Advantun Hub - Centro de trabajo unificado para Windows y Linux",
   "main": "dist-electron/electron/main.js",
   "author": "Advantun",
   "private": true,
@@ -10,9 +11,15 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
     "build": "npm run build:renderer && npm run build:electron",
+    "prepare:tools": "node scripts/prepare-bundled-tools.mjs",
+    "prepare:tools:win": "node scripts/prepare-bundled-tools.mjs --platform win32",
+    "prepare:tools:linux": "node scripts/prepare-bundled-tools.mjs --platform linux",
+    "prepare:tools:all": "node scripts/prepare-bundled-tools.mjs --platform all",
     "start": "npm run build && electron .",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder",
+    "pack": "npm run prepare:tools && npm run build && electron-builder --dir",
+    "dist": "npm run prepare:tools && npm run build && electron-builder",
+    "dist:win": "npm run prepare:tools:win && npm run build && electron-builder --win",
+    "dist:linux": "npm run prepare:tools:linux && npm run build && electron-builder --linux",
     "release:drive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -BumpMinor",
     "release:drive:current": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -SkipBuild"
   },
@@ -25,13 +32,8 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "assets/icon.ico"
-    ],
-    "extraResources": [
-      {
-        "from": "assets",
-        "to": "assets"
-      }
+      "assets/icon.ico",
+      "assets/icon.png"
     ],
     "win": {
       "target": [
@@ -42,7 +44,17 @@
           ]
         }
       ],
-      "icon": "assets/icon.ico"
+      "icon": "assets/icon.ico",
+      "extraResources": [
+        {
+          "from": "assets",
+          "to": "assets"
+        },
+        {
+          "from": "bundled-tools/win32",
+          "to": "tools"
+        }
+      ]
     },
     "msi": {
       "oneClick": false,
@@ -51,6 +63,77 @@
       "createStartMenuShortcut": true,
       "runAfterFinish": true,
       "shortcutName": "Advantun Hub"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "syncDesktopName": true,
+      "category": "Network;Utility;",
+      "maintainer": "Advantun <tecnica@advantun.com>",
+      "vendor": "Advantun",
+      "synopsis": "Centro de trabajo unificado ISP con WinBox, PuTTY y The Dude",
+      "description": "Advantun Hub centraliza plataformas web ISP y herramientas locales de red (WinBox 4, WinBox 3, PuTTY y The Dude 7.14.3).",
+      "desktop": {
+        "entry": {
+          "Name": "Advantun Hub",
+          "Comment": "Centro de trabajo unificado para ISP y redes",
+          "Categories": "Network;Utility;",
+          "StartupWMClass": "advantun-hub"
+        }
+      },
+      "extraResources": [
+        {
+          "from": "assets",
+          "to": "assets",
+          "filter": [
+            "**/*",
+            "!*.exe"
+          ]
+        },
+        {
+          "from": "bundled-tools/linux",
+          "to": "tools"
+        }
+      ]
+    },
+    "deb": {
+      "packageName": "advantun-hub",
+      "depends": [
+        "libgtk-3-0 | libgtk-3-0t64",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0 | libatspi2.0-0t64",
+        "libuuid1",
+        "libsecret-1-0",
+        "putty",
+        "libxcb-icccm4",
+        "libxcb-image0",
+        "libxcb-keysyms1",
+        "libxcb-render-util0",
+        "libxcb-shape0",
+        "libxkbcommon-x11-0"
+      ],
+      "recommends": [
+        "libappindicator3-1",
+        "wine | winehq-stable | winehq-devel | winehq-staging | wine64",
+        "wmctrl"
+      ]
     }
   },
   "dependencies": {

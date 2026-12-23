@@ -146,6 +146,21 @@ export function killWorkspaceBrowserProcesses(profileDirs: string[], sync = fals
   if (markers.length === 0) return;
 
   const pattern = markers.map((m) => m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+
+  if (process.platform !== 'win32') {
+    const args = ['-f', pattern];
+    try {
+      if (sync) {
+        execFileSync('pkill', args, { timeout: 3500, stdio: 'ignore' });
+      } else {
+        execFile('pkill', args, { timeout: 4500 }, () => {});
+      }
+    } catch {
+      // pkill exits 1 if no matching process is running
+    }
+    return;
+  }
+
   const psScript =
     `$procs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'" ` +
     `| Where-Object { $_.CommandLine -and ($_.CommandLine.ToLower() -match '${pattern}') }; ` +
@@ -175,12 +190,10 @@ function firstExisting(candidates: string[]): string {
 }
 
 /**
- * Detects installed Google-certified Chromium browsers ordered by Windows 11 resource efficiency:
- * 1. Microsoft Edge (Efficiency Mode, Sleeping Tabs, shared OS binaries, preinstalled on Win11)
- * 2. Brave (lightweight, built-in ad/tracker blocker saves RAM & network)
- * 3. Google Chrome (classic fallback)
+ * Detects installed Google-certified Chromium browsers ordered by resource efficiency.
  */
 export function detectAllInstalledBrowsers(lang: AppLanguage = 'es'): DetectedBrowserEntry[] {
+  const isWin = process.platform === 'win32';
   const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const localAppData = process.env['LOCALAPPDATA'] || path.join(os.homedir(), 'AppData', 'Local');
@@ -191,53 +204,105 @@ export function detectAllInstalledBrowsers(lang: AppLanguage = 'es'): DetectedBr
     shortName: string;
     description: string;
     paths: string[];
-  }> = [
-    {
-      kind: 'edge',
-      name: 'Microsoft Edge',
-      shortName: 'Edge',
-      description: tr(
-        lang,
-        'Más liviano en Windows 11 · Modo Eficiencia, pestañas en reposo y preinstalado',
-        'Lightest on Windows 11 · Efficiency Mode, sleeping tabs & preinstalled',
-      ),
-      paths: [
-        path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      ],
-    },
-    {
-      kind: 'brave',
-      name: 'Brave',
-      shortName: 'Brave',
-      description: tr(
-        lang,
-        'Ligero · Bloqueador de rastreadores/anuncios integrado (menor consumo)',
-        'Lightweight · Built-in ad/tracker blocker (lower usage)',
-      ),
-      paths: [
-        path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-        path.join(pf86, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-        path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-      ],
-    },
-    {
-      kind: 'chrome',
-      name: 'Google Chrome',
-      shortName: 'Chrome',
-      description: tr(
-        lang,
-        'Navegador clásico de Google (mayor consumo de RAM)',
-        'Classic Google browser (higher RAM usage)',
-      ),
-      paths: [
-        path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      ],
-    },
-  ];
+  }> = isWin
+    ? [
+        {
+          kind: 'edge',
+          name: 'Microsoft Edge',
+          shortName: 'Edge',
+          description: tr(
+            lang,
+            'Más liviano en Windows 11 · Modo Eficiencia, pestañas en reposo y preinstalado',
+            'Lightest on Windows 11 · Efficiency Mode, sleeping tabs & preinstalled',
+          ),
+          paths: [
+            path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          ],
+        },
+        {
+          kind: 'brave',
+          name: 'Brave',
+          shortName: 'Brave',
+          description: tr(
+            lang,
+            'Ligero · Bloqueador de rastreadores/anuncios integrado (menor consumo)',
+            'Lightweight · Built-in ad/tracker blocker (lower usage)',
+          ),
+          paths: [
+            path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+            path.join(pf86, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+            path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+          ],
+        },
+        {
+          kind: 'chrome',
+          name: 'Google Chrome',
+          shortName: 'Chrome',
+          description: tr(
+            lang,
+            'Navegador clásico de Google (mayor consumo de RAM)',
+            'Classic Google browser (higher RAM usage)',
+          ),
+          paths: [
+            path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          ],
+        },
+      ]
+    : [
+        {
+          kind: 'chrome',
+          name: 'Google Chrome / Chromium',
+          shortName: 'Chrome',
+          description: tr(
+            lang,
+            'Navegador Chromium / Google Chrome en Linux',
+            'Chromium / Google Chrome browser on Linux',
+          ),
+          paths: [
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/google-chrome',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/snap/bin/chromium',
+            '/opt/google/chrome/google-chrome',
+          ],
+        },
+        {
+          kind: 'brave',
+          name: 'Brave',
+          shortName: 'Brave',
+          description: tr(
+            lang,
+            'Ligero · Bloqueador de rastreadores/anuncios integrado (menor consumo)',
+            'Lightweight · Built-in ad/tracker blocker (lower usage)',
+          ),
+          paths: [
+            '/usr/bin/brave-browser',
+            '/usr/bin/brave-browser-stable',
+            '/snap/bin/brave',
+            '/opt/brave.com/brave/brave-browser',
+          ],
+        },
+        {
+          kind: 'edge',
+          name: 'Microsoft Edge',
+          shortName: 'Edge',
+          description: tr(
+            lang,
+            'Microsoft Edge para Linux',
+            'Microsoft Edge for Linux',
+          ),
+          paths: [
+            '/usr/bin/microsoft-edge-stable',
+            '/usr/bin/microsoft-edge',
+            '/opt/microsoft/msedge/msedge',
+          ],
+        },
+      ];
 
   const found: DetectedBrowserEntry[] = [];
   for (const spec of specs) {

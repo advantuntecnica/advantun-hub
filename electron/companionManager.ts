@@ -231,6 +231,9 @@ export class CompanionManager {
   }
 
   private captureViaScreenSnapExe(): Promise<string | null> {
+    if (process.platform !== 'win32') {
+      return Promise.resolve(null);
+    }
     return new Promise((resolve) => {
       const exe = this.getScreenSnapExePath();
       if (!exe || this.mainWindow.isDestroyed()) {

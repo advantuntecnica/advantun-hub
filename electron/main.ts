@@ -284,11 +284,20 @@ if (!gotLock) {
 }
 
 function getAppIconPath(): string | undefined {
-  const candidates = [
-    path.join(process.resourcesPath || '', 'assets', 'icon.ico'),
-    path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
-    path.join(__dirname, '..', '..', 'assets', 'icon.png'),
-  ];
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(process.resourcesPath || '', 'assets', 'icon.ico'),
+          path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
+          path.join(process.resourcesPath || '', 'assets', 'icon.png'),
+          path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+        ]
+      : [
+          path.join(process.resourcesPath || '', 'assets', 'icon.png'),
+          path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+          path.join(process.resourcesPath || '', 'assets', 'icon.ico'),
+          path.join(__dirname, '..', '..', 'assets', 'icon.ico'),
+        ];
   for (const candidate of candidates) {
     if (candidate && fs.existsSync(candidate)) return candidate;
   }
@@ -1479,8 +1488,8 @@ function handleLaunchTool(req: LaunchToolRequest, targetWindowId = 'main'): Laun
         title: tr(lang, `${tool.name} ya está abierto`, `${tool.name} is already running`),
         message: tr(
           lang,
-          'Se trajo al frente la instancia existente en Windows (solo se permite 1 instancia).',
-          'Brought the existing Windows instance to front (only 1 instance allowed).',
+          'Se trajo al frente la instancia existente (solo se permite 1 instancia).',
+          'Brought the existing instance to front (only 1 instance allowed).',
         ),
       });
       return { ok: true, embedded: false };
@@ -1489,7 +1498,7 @@ function handleLaunchTool(req: LaunchToolRequest, targetWindowId = 'main'): Laun
     }
   }
 
-  const shouldEmbed = !req.external && tool.embedInApp !== false && Boolean(embedManager);
+  const shouldEmbed = process.platform === 'win32' && !req.external && tool.embedInApp !== false && Boolean(embedManager);
 
   // Evitar instancias duplicadas al hacer clic de nuevo en una herramienta .exe ya abierta (sin IP destino específica)
   if (shouldEmbed && !req.target?.trim() && embedManager) {
@@ -1979,17 +1988,24 @@ function registerIpcHandlers(): void {
     const parentWin = BrowserWindow.fromWebContents(event.sender) || mainWindow;
     if (!parentWin) return null;
     const lang = configStore.get().language;
+    const filters =
+      process.platform === 'win32'
+        ? [
+            { name: tr(lang, 'Aplicaciones Windows', 'Windows Applications'), extensions: ['exe', 'bat', 'cmd', 'lnk'] },
+            { name: tr(lang, 'Todos los archivos', 'All files'), extensions: ['*'] },
+          ]
+        : [
+            { name: tr(lang, 'Todos los ejecutables', 'All executables'), extensions: ['*'] },
+            { name: tr(lang, 'Ejecutables Windows / Wine (.exe)', 'Windows / Wine Executables (.exe)'), extensions: ['exe', 'AppImage', 'sh'] },
+          ];
     const res = await dialog.showOpenDialog(parentWin, {
       title: tr(lang, 'Seleccionar herramienta ejecutable', 'Select executable tool'),
-      filters: [
-        { name: tr(lang, 'Aplicaciones Windows', 'Windows Applications'), extensions: ['exe', 'bat', 'cmd', 'lnk'] },
-        { name: tr(lang, 'Todos los archivos', 'All files'), extensions: ['*'] },
-      ],
+      filters,
       properties: ['openFile'],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     const picked = res.filePaths[0];
-    if (/\\Program Files\\WindowsApps\\/i.test(picked)) {
+    if (process.platform === 'win32' && /\\Program Files\\WindowsApps\\/i.test(picked)) {
       const shellUri = resolveWindowsAppsExeToShellUri(picked);
       if (shellUri) return shellUri;
     }
@@ -2019,10 +2035,10 @@ function registerIpcHandlers(): void {
           kind === 'thedude'
             ? tr(
                 lang,
-                `No se encontró dude.exe dentro de "${dir}". Selecciona la carpeta donde está instalado The Dude o elige el .exe directamente.`,
-                `dude.exe was not found inside "${dir}". Select The Dude installation folder or pick the .exe directly.`,
+                `No se encontró dude.exe dentro de "${dir}". Selecciona la carpeta donde está instalado The Dude o elige el ejecutable directamente.`,
+                `dude.exe was not found inside "${dir}". Select The Dude installation folder or pick the executable directly.`,
               )
-            : tr(lang, `No se encontró un archivo .exe dentro de "${dir}".`, `No .exe file was found inside "${dir}".`),
+            : tr(lang, `No se encontró un archivo ejecutable dentro de "${dir}".`, `No executable file was found inside "${dir}".`),
       };
     }
     return { ok: true, path: exe };
@@ -3408,13 +3424,15 @@ function registerIpcHandlers(): void {
 }
 
 app.whenReady().then(() => {
-  app.setAppUserModelId('com.advantun.hub');
-  // Best-effort cleanup of any previous hot-swapped native helper binary
-  try {
-    const prevHost = path.join(__dirname, '..', '..', 'assets', 'EmbedHost.prev.exe');
-    if (fs.existsSync(prevHost)) fs.unlinkSync(prevHost);
-  } catch {
-    // ignore if still in use
+  if (process.platform === 'win32') {
+    app.setAppUserModelId('com.advantun.hub');
+    // Best-effort cleanup of any previous hot-swapped native helper binary
+    try {
+      const prevHost = path.join(__dirname, '..', '..', 'assets', 'EmbedHost.prev.exe');
+      if (fs.existsSync(prevHost)) fs.unlinkSync(prevHost);
+    } catch {
+      // ignore if still in use
+    }
   }
 
   configStore = new ConfigStore();

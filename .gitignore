@@ -5,6 +5,8 @@ node_modules/
 dist/
 dist-electron/
 release/
+bundled-tools/
+.cache/
 
 # Local secrets & updater token (NEVER commit tokens to Git)
 .env
