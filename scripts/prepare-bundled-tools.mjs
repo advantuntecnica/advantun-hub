@@ -184,7 +184,7 @@ function find7zBinary() {
   for (const bin of candidates) {
     if (bin.includes(path.sep) && !fs.existsSync(bin)) continue;
     try {
-      execFileSync(bin, ['--help'], { stdio: 'ignore', timeout: 5000 });
+      execFileSync(bin, ['-h'], { stdio: 'ignore', timeout: 5000 });
       return bin;
     } catch {
       // try next

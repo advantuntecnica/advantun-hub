@@ -1,0 +1,207 @@
+name: Build & Publish Release (Windows + Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Release notes (optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (.deb + .AppImage)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install p7zip-full
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Write optional GitHub updater config
+        if: ${{ secrets.UPDATER_GITHUB_TOKEN != '' }}
+        env:
+          UPDATER_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync(
+              "assets/updater-config.json",
+              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token: process.env.UPDATER_TOKEN }, null, 2) + "\n",
+              "utf8"
+            );
+          '
+
+      - name: Prepare bundled tools for Linux (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY)
+        run: node scripts/prepare-bundled-tools.mjs --platform linux
+
+      - name: Build renderer & Electron
+        run: npm run build
+
+      - name: Package Linux installers (.deb and .AppImage)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --linux --config.electronDist="node_modules/electron/dist"
+
+      - name: Upload Linux installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-installers
+          path: |
+            release/*.deb
+            release/*.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (.msi)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Write optional GitHub updater config
+        if: ${{ secrets.UPDATER_GITHUB_TOKEN != '' }}
+        env:
+          UPDATER_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync(
+              "assets/updater-config.json",
+              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token: process.env.UPDATER_TOKEN }, null, 2) + "\n",
+              "utf8"
+            );
+          '
+
+      - name: Prepare bundled tools for Windows (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY)
+        run: node scripts/prepare-bundled-tools.mjs --platform win32
+
+      - name: Build renderer & Electron
+        run: npm run build
+
+      - name: Package Windows MSI installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win --config.electronDist="node_modules/electron/dist"
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: release/*.msi
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-linux, build-windows]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows & Linux installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate latest.json & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+        run: |
+          set -euo pipefail
+          ls -lh dist-release/
+
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && -n "${GITHUB_REF_NAME:-}" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          fi
+
+          MSI_PATH="$(find dist-release -maxdepth 1 -type f -name '*.msi' | head -n 1 || true)"
+          DEB_PATH="$(find dist-release -maxdepth 1 -type f -name '*.deb' | head -n 1 || true)"
+          APPIMAGE_PATH="$(find dist-release -maxdepth 1 -type f -name '*.AppImage' | head -n 1 || true)"
+
+          DEFAULT_NOTES="Advantun Hub ${TAG} — Instaladores para Windows (.msi) y Linux (.deb / .AppImage) con The Dude 7.14.3, WinBox 4.5, WinBox 3.41 y PuTTY incluidos."
+          NOTES="${INPUT_NOTES:-$DEFAULT_NOTES}"
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const crypto = require("crypto");
+
+            const [outPath, version, notes, msiPath, debPath, appImagePath] = process.argv.slice(1);
+            const parts = version.split(".");
+            const shortVersion = parts[2] === "0" ? `${parts[0]}.${parts[1]}` : version;
+
+            const statHash = (p) => {
+              if (!p || !fs.existsSync(p)) return undefined;
+              const hash = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+              return {
+                fileName: path.basename(p),
+                sizeBytes: fs.statSync(p).size,
+                sha256: hash,
+              };
+            };
+
+            const win32 = statHash(msiPath);
+            const linuxDeb = statHash(debPath);
+            const linuxAppImage = statHash(appImagePath);
+            const platforms = {};
+            if (win32) platforms.win32 = win32;
+            if (linuxDeb) platforms.linuxDeb = linuxDeb;
+            if (linuxAppImage) platforms.linuxAppImage = linuxAppImage;
+
+            const primary = win32 || linuxDeb || linuxAppImage || {};
+            const manifest = {
+              version,
+              shortVersion,
+              ...primary,
+              notes,
+              publishedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+              platforms,
+            };
+            fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+            console.log("Generated latest.json:\n" + JSON.stringify(manifest, null, 2));
+          ' "dist-release/latest.json" "$VERSION" "$NOTES" "$MSI_PATH" "$DEB_PATH" "$APPIMAGE_PATH"
+
+          UPLOAD_FILES=()
+          [[ -n "$MSI_PATH" ]] && UPLOAD_FILES+=("$MSI_PATH")
+          [[ -n "$DEB_PATH" ]] && UPLOAD_FILES+=("$DEB_PATH")
+          [[ -n "$APPIMAGE_PATH" ]] && UPLOAD_FILES+=("$APPIMAGE_PATH")
+          UPLOAD_FILES+=("dist-release/latest.json")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
+            gh release edit "$TAG" --title "Advantun Hub $TAG" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "${UPLOAD_FILES[@]}" --title "Advantun Hub $TAG" --notes "$NOTES" --latest
+          fi
