@@ -4073,7 +4073,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="flex items-center gap-2">
                     <Download size={15} className="text-[var(--accent)]" />
                     <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                      {L('Actualizaciones automáticas (Google Drive)', 'Automatic updates (Google Drive)')}
+                      {L('Actualizaciones automáticas (GitHub Releases)', 'Automatic updates (GitHub Releases)')}
                     </h2>
                   </div>
                   <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
@@ -4094,16 +4094,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         )
                       : updateState?.status === 'downloaded'
                         ? L(
-                            'Descarga verificada y lista. Al instalar, Advantun Hub se cerrará, reemplazará el .exe y se abrirá automáticamente.',
-                            'Download verified and ready. Installing will close Advantun Hub, replace the .exe and relaunch automatically.',
+                            'Descarga verificada y lista. Al instalar, Advantun Hub aplicará el nuevo paquete automáticamente.',
+                            'Download verified and ready. Installing will apply the new package automatically.',
                           )
                         : updateState?.status === 'up-to-date'
                           ? L('Tenés instalada la última versión disponible.', 'You are on the latest available version.')
                           : updateState?.status === 'error'
                             ? updateState.error || L('No se pudo comprobar actualizaciones.', 'Could not check for updates.')
                             : L(
-                                'Advantun Hub comprueba automáticamente si publicaste una nueva versión en tu carpeta de Google Drive.',
-                                'Advantun Hub automatically checks if a newer version was published to your Google Drive folder.',
+                                'Advantun Hub comprueba automáticamente nuevas versiones en https://github.com/advantuntecnica/advantun-hub/releases/',
+                                'Advantun Hub automatically checks for new versions at https://github.com/advantuntecnica/advantun-hub/releases/',
                               )}
                 </p>
 
@@ -4185,6 +4185,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </span>
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => void window.hubAPI.openExternal('https://github.com/advantuntecnica/advantun-hub/releases')}
+                    className="win-btn h-8 px-3 text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <ExternalLink size={12} />
+                    <span>{L('Ver GitHub Releases', 'Open GitHub Releases')}</span>
+                  </button>
 
                   {updateState?.status === 'available' && onDownloadUpdate && (
                     <button
