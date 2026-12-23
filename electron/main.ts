@@ -252,6 +252,10 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+if (process.platform === 'linux' && process.env.DISPLAY) {
+  // Force X11/XWayland backend so native X11 window embedding (EmbedHostLinux) works on both X11 and Wayland desktops
+  app.commandLine.appendSwitch('ozone-platform', 'x11');
+}
 
 function getThemeBg(theme: AppTheme): string {
   switch (theme) {
@@ -1498,7 +1502,7 @@ function handleLaunchTool(req: LaunchToolRequest, targetWindowId = 'main'): Laun
     }
   }
 
-  const shouldEmbed = process.platform === 'win32' && !req.external && tool.embedInApp !== false && Boolean(embedManager);
+  const shouldEmbed = !req.external && tool.embedInApp !== false && Boolean(embedManager?.isSupported());
 
   // Evitar instancias duplicadas al hacer clic de nuevo en una herramienta .exe ya abierta (sin IP destino específica)
   if (shouldEmbed && !req.target?.trim() && embedManager) {

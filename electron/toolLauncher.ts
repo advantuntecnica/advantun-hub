@@ -21,7 +21,15 @@ export function isProcessPidAlive(pid: number | null | undefined): boolean {
   }
 }
 
-function findWineBinary(): string {
+export function buildLinuxX11Env(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GDK_BACKEND: 'x11',
+    QT_QPA_PLATFORM: 'xcb',
+  };
+}
+
+export function findWineBinary(): string {
   const candidates = [
     process.env['ADVANTUN_WINE_BIN'] || '',
     '/usr/bin/wine',

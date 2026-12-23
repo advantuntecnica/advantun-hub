@@ -23,7 +23,7 @@ import {
   killWorkspaceBrowserProcesses,
   normalizeGoogleSearchOrUrl,
 } from './googleBrowser';
-import { buildToolArgs } from './toolLauncher';
+import { buildLinuxX11Env, buildToolArgs, findWineBinary } from './toolLauncher';
 import { resolveWindowsAppsExeToShellUri } from './nativeIntegrations';
 
 interface InternalSession extends EmbeddedSession {
@@ -71,6 +71,18 @@ export class EmbedManager {
   }
 
   private getHostExePath(): string {
+    if (process.platform === 'linux') {
+      if (!process.env.DISPLAY) return '';
+      const candidates = [
+        path.join(process.resourcesPath || '', 'assets', 'EmbedHostLinux'),
+        path.join(__dirname, '..', '..', 'assets', 'EmbedHostLinux'),
+      ];
+      for (const c of candidates) {
+        if (c && fs.existsSync(c)) return c;
+      }
+      return '';
+    }
+    if (process.platform !== 'win32') return '';
     const candidates = [
       path.join(process.resourcesPath || '', 'assets', 'EmbedHost.exe'),
       path.join(__dirname, '..', '..', 'assets', 'EmbedHost.exe'),
@@ -81,17 +93,18 @@ export class EmbedManager {
     return '';
   }
 
+  public isSupported(): boolean {
+    return Boolean(this.getHostExePath());
+  }
+
   private ensureHost(): boolean {
-    if (process.platform !== 'win32') {
-      return false;
-    }
     if (this.hostProc && !this.hostProc.killed && this.hostProc.exitCode === null) {
       return true;
     }
 
     const hostExe = this.getHostExePath();
     if (!hostExe) {
-      console.error('[EmbedManager] EmbedHost.exe not found');
+      console.error('[EmbedManager] Native embed host binary not found for platform:', process.platform);
       return false;
     }
 
@@ -421,12 +434,15 @@ export class EmbedManager {
     const targetUrl = rawUrl ? normalizeGoogleSearchOrUrl(rawUrl) : 'https://mail.google.com/';
     const targetKey = this.getGooglePlatformKey(targetUrl);
 
+    const spawnEnv = process.platform === 'linux' ? buildLinuxX11Env() : undefined;
+
     const spawnTabInProfile = (urlToOpen: string, newWindow = false) => {
       const helper = spawn(
         info.path,
         buildBrowserLaunchArgs(info, { url: urlToOpen, appMode: false, newWindow }),
         {
           cwd: path.dirname(info.path),
+          env: spawnEnv,
           detached: true,
           stdio: 'ignore',
           windowsHide: false,
@@ -436,8 +452,8 @@ export class EmbedManager {
       helper.unref();
     };
 
-    // 1. Explicit external window requested (Shift+Click) or non-Windows platform (no Win32 EmbedHost)
-    if (opts.external || process.platform !== 'win32') {
+    // 1. Explicit external window requested (Shift+Click) or embedding host unavailable (e.g. headless)
+    if (opts.external || !this.isSupported()) {
       try {
         spawnTabInProfile(targetUrl, true);
         return { ok: true, browserName: info.name };
@@ -494,8 +510,8 @@ export class EmbedManager {
         ok: false,
         error: tr(
           lang,
-          'No se pudo iniciar el motor de integración Win32 (EmbedHost.exe).',
-          'Could not start the Win32 embedding engine (EmbedHost.exe).',
+          'No se pudo iniciar el motor de integración de ventanas nativo.',
+          'Could not start the native window embedding engine.',
         ),
       };
     }
@@ -532,6 +548,7 @@ export class EmbedManager {
     try {
       const child = spawn(info.path, args, {
         cwd: path.dirname(info.path),
+        env: spawnEnv,
         detached: false,
         stdio: 'ignore',
         windowsHide: false,
@@ -571,7 +588,7 @@ export class EmbedManager {
 
       // IMPORTANT: Do NOT delete the session or trigger background cleanup on child.on('exit')!
       // Edge/Brave/Chrome frequently hand off to another process and exit the launcher PID immediately;
-      // EmbedHost.exe owns the real window lifecycle and emits CLOSED|<id> / FAILED|<id>.
+      // EmbedHost owns the real window lifecycle and emits CLOSED|<id> / FAILED|<id>.
       child.on('error', () => {});
 
       const { lastRect: _r, ...pub } = session;
@@ -587,6 +604,13 @@ export class EmbedManager {
 
   private getWindowHwndDecimal(win: BrowserWindow): string {
     const buf = win.getNativeWindowHandle();
+    if (process.platform === 'linux') {
+      // On Linux X11, getNativeWindowHandle() returns an unsigned 32-bit or 64-bit XID
+      if (buf.length >= 8) {
+        return buf.readBigUInt64LE(0).toString();
+      }
+      return buf.readUInt32LE(0).toString();
+    }
     if (buf.length >= 8) {
       return buf.readBigInt64LE(0).toString();
     }
@@ -633,12 +657,13 @@ export class EmbedManager {
     },
   ): { ok: boolean; session?: EmbeddedSession; error?: string; launchedCommand?: string } {
     const lang = opts.lang || 'es';
+    const isWin = process.platform === 'win32';
     let exePath = tool.path?.trim() || '';
-    if (exePath && /\\Program Files\\WindowsApps\\/i.test(exePath)) {
+    if (isWin && exePath && /\\Program Files\\WindowsApps\\/i.test(exePath)) {
       const resolved = resolveWindowsAppsExeToShellUri(exePath);
       if (resolved) exePath = resolved;
     }
-    const isShellAppsFolder = Boolean(exePath && /^shell:AppsFolder\\/i.test(exePath));
+    const isShellAppsFolder = isWin && Boolean(exePath && /^shell:AppsFolder\\/i.test(exePath));
     if (!exePath || (!isShellAppsFolder && !fs.existsSync(exePath))) {
       return {
         ok: false,
@@ -655,8 +680,8 @@ export class EmbedManager {
         ok: false,
         error: tr(
           lang,
-          'No se pudo iniciar el motor de integración Win32 (EmbedHost.exe).',
-          'Could not start the Win32 embedding engine (EmbedHost.exe).',
+          'No se pudo iniciar el motor de integración de ventanas nativo.',
+          'Could not start the native window embedding engine.',
         ),
       };
     }
@@ -668,15 +693,47 @@ export class EmbedManager {
       extraArgs: opts.extraArgs,
     });
 
-    const isWindowsAppsAlias = /\\Microsoft\\WindowsApps\\[^\\]+\.exe$/i.test(exePath);
+    const isLinuxWineExe = !isWin && exePath.toLowerCase().endsWith('.exe');
+    let wineBin = '';
+    if (isLinuxWineExe) {
+      wineBin = findWineBinary();
+      if (!wineBin) {
+        return {
+          ok: false,
+          error: tr(
+            lang,
+            `"${tool.name}" es una aplicación Windows (.exe) y requiere Wine en Linux. Instálalo con: sudo apt install wine wine32 wine64`,
+            `"${tool.name}" is a Windows executable (.exe) and requires Wine on Linux. Install it with: sudo apt install wine wine32 wine64`,
+          ),
+        };
+      }
+    }
+
+    const isWindowsAppsAlias = isWin && /\\Microsoft\\WindowsApps\\[^\\]+\.exe$/i.test(exePath);
     const adoptHint =
       tool.kind === 'putty'
         ? 'putty'
-        : tool.id === '__outlook_native__' || /outlook|olk/i.test(path.basename(exePath || '')) || /OutlookForWindows/i.test(exePath)
-          ? 'outlook'
-          : /whatsapp/i.test(path.basename(exePath || '')) || /WhatsApp/i.test(exePath) || /whatsapp/i.test(tool.name || '')
-            ? 'whatsapp'
-            : '';
+        : tool.kind === 'thedude'
+          ? isWin
+            ? ''
+            : 'thedude'
+          : tool.kind === 'winbox3'
+            ? isWin
+              ? ''
+              : 'winbox3'
+            : tool.kind === 'winbox4'
+              ? isWin
+                ? ''
+                : 'winbox4'
+              : tool.id === '__outlook_native__' || /outlook|olk/i.test(path.basename(exePath || '')) || /OutlookForWindows/i.test(exePath)
+                ? 'outlook'
+                : /whatsapp/i.test(path.basename(exePath || '')) || /WhatsApp/i.test(exePath) || /whatsapp/i.test(tool.name || '')
+                  ? 'whatsapp'
+                  : isLinuxWineExe
+                    ? `exe:${path.basename(exePath)}`
+                    : '';
+
+    const linuxEnv = !isWin ? buildLinuxX11Env() : undefined;
 
     try {
       let child: ChildProcess;
@@ -697,9 +754,18 @@ export class EmbedManager {
           windowsHide: true,
           shell: false,
         });
+      } else if (isLinuxWineExe) {
+        child = spawn(wineBin, [exePath, ...args], {
+          cwd: path.dirname(exePath),
+          env: linuxEnv,
+          detached: false,
+          stdio: 'ignore',
+          shell: false,
+        });
       } else {
         child = spawn(exePath, args, {
           cwd: path.dirname(exePath),
+          env: linuxEnv,
           detached: false,
           stdio: 'ignore',
           windowsHide: false,
@@ -744,9 +810,9 @@ export class EmbedManager {
       this.sendLine(`EMBED|${id}|${parentHwnd}|${launchedPid}|${rectStr}|1${adoptHint ? `|${adoptHint}` : ''}`);
 
       child.on('error', () => {});
-      // For multi-process / launcher-stub apps (Outlook MSIX olk.exe, WhatsApp Store, PuTTY), the launcher PID may exit
-      // while the real window is still alive; let EmbedHost.exe emit CLOSED|<id> when the real window closes.
-      if (adoptHint !== 'outlook' && adoptHint !== 'whatsapp' && adoptHint !== 'putty') {
+      // For multi-process / launcher-stub apps (Outlook MSIX olk.exe, WhatsApp Store, PuTTY, Wine .exe on Linux),
+      // the launcher PID may exit while the real window is still alive; let EmbedHost emit CLOSED|<id> when the real window closes.
+      if (!isLinuxWineExe && adoptHint !== 'outlook' && adoptHint !== 'whatsapp' && adoptHint !== 'putty') {
         child.on('exit', () => {
           if (this.sessions.has(id)) {
             this.sessions.delete(id);
@@ -760,7 +826,9 @@ export class EmbedManager {
       return {
         ok: true,
         session: pub,
-        launchedCommand: [path.basename(exePath), ...args].join(' '),
+        launchedCommand: isLinuxWineExe
+          ? [path.basename(wineBin), path.basename(exePath), ...args].join(' ')
+          : [path.basename(exePath), ...args].join(' '),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -939,7 +1007,20 @@ export class EmbedManager {
       setTimeout(() => {
         if (this.isPidAlive(pid)) {
           try {
-            execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+            if (process.platform === 'win32') {
+              execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+            } else {
+              process.kill(pid, 'SIGTERM');
+              setTimeout(() => {
+                if (this.isPidAlive(pid)) {
+                  try {
+                    process.kill(pid, 'SIGKILL');
+                  } catch {
+                    // ignore
+                  }
+                }
+              }, 400);
+            }
           } catch {
             // ignore
           }

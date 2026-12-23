@@ -28,11 +28,14 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install p7zip-full
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
+      - name: Install Linux build dependencies (p7zip-full, libx11-dev)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full libx11-dev
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Build native Linux X11 window embedding host (EmbedHostLinux)
+        run: npm run build:linux-host
 
       - name: Write optional GitHub updater config
         env:

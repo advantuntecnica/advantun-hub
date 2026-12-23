@@ -9,7 +9,7 @@ import { inferPlatformCategory } from '../shared/platforms';
 import { DEFAULT_CUSTOM_THEME, type AppConfig, type AppTheme, type LocalToolItem, type WebAppItem } from '../shared/types';
 
 const CONFIG_FILENAME = 'advantun-hub-config.json';
-const CURRENT_UI_STYLE_VERSION = 8; // v8: Replaced win11-acrylic with customizable theme
+const CURRENT_UI_STYLE_VERSION = 9; // v9: Enable native X11/XWayland window embedding on Linux
 const VALID_THEMES = new Set<AppTheme>(['win95', 'win95-dark', 'dark', 'light', 'custom']);
 
 export function normalizeUiZoom(raw: unknown): number {
@@ -402,7 +402,6 @@ export function getDefaultWebs(): WebAppItem[] {
 
 export function getDefaultTools(skipDetect = false): LocalToolItem[] {
   const detected = skipDetect ? { putty: '', winbox4: '', winbox3: '', thedude: '' } : detectSystemTools();
-  const defaultEmbed = process.platform === 'win32';
   return [
     {
       id: 'winbox4',
@@ -412,7 +411,7 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'winbox4',
       color: '#2563eb',
       icon: 'router',
-      embedInApp: defaultEmbed,
+      embedInApp: true,
     },
     {
       id: 'winbox3',
@@ -422,7 +421,7 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'winbox3',
       color: '#0d9488',
       icon: 'history',
-      embedInApp: defaultEmbed,
+      embedInApp: true,
     },
     {
       id: 'putty',
@@ -432,7 +431,7 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'putty',
       color: '#ea580c',
       icon: 'terminal',
-      embedInApp: defaultEmbed,
+      embedInApp: true,
     },
     {
       id: 'thedude',
@@ -442,7 +441,7 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'thedude',
       color: '#4f46e5',
       icon: 'network',
-      embedInApp: defaultEmbed,
+      embedInApp: true,
     },
   ];
 }
@@ -554,6 +553,7 @@ export class ConfigStore {
         const needsV5Migration = prevStyleVersion < 5;
         const needsV6Migration = prevStyleVersion < 6;
         const needsV7Migration = prevStyleVersion < 7;
+        const needsV9Migration = prevStyleVersion < 9;
         if (needsV2Migration && !migratedWebs.some((w) => w.url.toLowerCase().includes('whatsapp.com'))) {
           const defaultWa = defaults.webs.find((w) => w.id === 'whatsapp');
           if (defaultWa) migratedWebs.push(defaultWa);
@@ -694,9 +694,14 @@ export class ConfigStore {
           !t.path || (!isShellAppsFolderUri(t.path) && !fs.existsSync(t.path));
         const hasMissingPath = merged.tools.some(isToolPathMissing);
         const detected = hasMissingPath ? detectSystemTools() : null;
-        const defaultEmbed = process.platform === 'win32';
         merged.tools = merged.tools.map((t) => {
-          let next = { ...t, embedInApp: t.embedInApp !== undefined ? t.embedInApp : defaultEmbed };
+          const upgradedEmbed =
+            needsV9Migration && process.platform === 'linux'
+              ? true
+              : t.embedInApp !== undefined
+                ? t.embedInApp
+                : true;
+          let next = { ...t, embedInApp: upgradedEmbed };
           if (isToolPathMissing(next) && detected) {
             if (next.kind === 'putty' && detected.putty) next = { ...next, path: detected.putty };
             if (next.kind === 'winbox4' && detected.winbox4) next = { ...next, path: detected.winbox4 };
@@ -707,7 +712,7 @@ export class ConfigStore {
         });
 
         merged.tools = enrichToolsWithExists(merged.tools);
-        if (needsV2Migration || needsV3Migration || needsV4Migration || needsV5Migration || needsV6Migration || needsV7Migration || hasMissingPath) {
+        if (needsV2Migration || needsV3Migration || needsV4Migration || needsV5Migration || needsV6Migration || needsV7Migration || needsV9Migration || hasMissingPath) {
           this.writeSync(merged);
         }
         return merged;

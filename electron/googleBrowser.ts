@@ -259,16 +259,16 @@ export function detectAllInstalledBrowsers(lang: AppLanguage = 'es'): DetectedBr
           shortName: 'Chrome',
           description: tr(
             lang,
-            'Navegador Chromium / Google Chrome en Linux',
-            'Chromium / Google Chrome browser on Linux',
+            'Navegador Google Chrome / Chromium en Linux',
+            'Google Chrome / Chromium browser on Linux',
           ),
           paths: [
             '/usr/bin/google-chrome-stable',
             '/usr/bin/google-chrome',
+            '/opt/google/chrome/google-chrome',
             '/usr/bin/chromium',
             '/usr/bin/chromium-browser',
             '/snap/bin/chromium',
-            '/opt/google/chrome/google-chrome',
           ],
         },
         {
@@ -283,8 +283,8 @@ export function detectAllInstalledBrowsers(lang: AppLanguage = 'es'): DetectedBr
           paths: [
             '/usr/bin/brave-browser',
             '/usr/bin/brave-browser-stable',
-            '/snap/bin/brave',
             '/opt/brave.com/brave/brave-browser',
+            '/snap/bin/brave',
           ],
         },
         {
@@ -377,6 +377,11 @@ export function buildBrowserLaunchArgs(
     '--no-default-browser-check',
     '--disable-background-mode',
   ];
+
+  if (process.platform === 'linux' && process.env.DISPLAY) {
+    // Ensure Chromium-based browsers create X11/XWayland windows so EmbedHostLinux can embed them inside Advantun Hub
+    args.push('--ozone-platform=x11');
+  }
 
   if (opts.remoteDebuggingPort && opts.remoteDebuggingPort > 0) {
     args.push(`--remote-debugging-port=${opts.remoteDebuggingPort}`);

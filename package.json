@@ -1,6 +1,6 @@
 {
   "name": "advantun-hub",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "desktopName": "advantun-hub.desktop",
   "description": "Advantun Hub - Centro de trabajo unificado para Windows y Linux",
   "main": "dist-electron/electron/main.js",
@@ -10,6 +10,7 @@
     "dev": "concurrently -k -n VITE,ELECTRON -c cyan,green \"vite\" \"npm run build:electron && wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
+    "build:linux-host": "gcc -O2 -Wall -Wextra -o assets/EmbedHostLinux native/EmbedHostLinux.c -lX11 -lm && chmod +x assets/EmbedHostLinux",
     "build": "npm run build:renderer && npm run build:electron",
     "prepare:tools": "node scripts/prepare-bundled-tools.mjs",
     "prepare:tools:win": "node scripts/prepare-bundled-tools.mjs --platform win32",
@@ -19,7 +20,7 @@
     "pack": "npm run prepare:tools && npm run build && electron-builder --dir",
     "dist": "npm run prepare:tools && npm run build && electron-builder",
     "dist:win": "npm run prepare:tools:win && npm run build && electron-builder --win",
-    "dist:linux": "npm run prepare:tools:linux && npm run build && electron-builder --linux",
+    "dist:linux": "npm run build:linux-host && npm run prepare:tools:linux && npm run build && electron-builder --linux",
     "release:drive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -BumpMinor",
     "release:drive:current": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -SkipBuild"
   },
@@ -48,7 +49,11 @@
       "extraResources": [
         {
           "from": "assets",
-          "to": "assets"
+          "to": "assets",
+          "filter": [
+            "**/*",
+            "!EmbedHostLinux"
+          ]
         },
         {
           "from": "bundled-tools/win32",
