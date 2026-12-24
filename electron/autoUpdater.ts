@@ -73,8 +73,25 @@ interface GitHubReleaseResponse {
   assets?: GitHubReleaseAsset[];
 }
 
+interface PlatformManifestEntry {
+  fileName?: string;
+  assetName?: string;
+  downloadUrl?: string;
+  sizeBytes?: number;
+  sha256?: string;
+}
+
+interface ExtendedManifest extends Partial<AppUpdateInfo> {
+  assetName?: string;
+  platforms?: {
+    win32?: PlatformManifestEntry;
+    linuxDeb?: PlatformManifestEntry;
+    linuxAppImage?: PlatformManifestEntry;
+  };
+}
+
 const CHECK_INITIAL_DELAY_MS = 8_000;
-const CHECK_INTERVAL_MS = 3 * 60 * 1000; // every 3 minutes
+const CHECK_INTERVAL_MS = 5 * 60 * 1000; // every 5 minutes
 const MAX_REDIRECTS = 8;
 
 function parseSemver(v: string): [number, number, number] {
@@ -110,7 +127,7 @@ function getRequest(
     const parsed = new URL(url);
     const mod = parsed.protocol === 'http:' ? http : https;
     const headers: Record<string, string> = {
-      'User-Agent': 'AdvantunHub-Updater/2.1',
+      'User-Agent': 'AdvantunHub-Updater/2.2',
       'Cache-Control': 'no-cache',
       Pragma: 'no-cache',
       ...(extraHeaders || {}),
@@ -143,6 +160,10 @@ function getRequest(
         }
         if (status < 200 || status >= 300) {
           res.resume();
+          if (status === 403 && String(res.headers['x-ratelimit-remaining'] || '') === '0') {
+            reject(new Error('HTTP 403 (GitHub API rate limit exceeded)'));
+            return;
+          }
           reject(new Error(`HTTP ${status}`));
           return;
         }
@@ -247,6 +268,63 @@ export class DriveAutoUpdater {
     }
   }
 
+  private pickPlatformFromManifest(manifest: ExtendedManifest, repo: string): AppUpdateInfo | null {
+    const versionStr = (manifest.version || '').trim().replace(/^v/i, '');
+    if (!versionStr) return null;
+
+    let entry: PlatformManifestEntry | undefined;
+    if (process.platform === 'linux') {
+      const isAppImage = Boolean(process.env.APPIMAGE);
+      const appImage = manifest.platforms?.linuxAppImage;
+      const deb = manifest.platforms?.linuxDeb;
+      if (isAppImage && appImage) {
+        entry = appImage;
+      } else if (deb) {
+        entry = deb;
+      } else if (appImage) {
+        entry = appImage;
+      }
+    } else {
+      entry = manifest.platforms?.win32;
+      if (!entry && manifest.fileName && /\.(msi|exe)$/i.test(manifest.fileName)) {
+        entry = {
+          fileName: manifest.fileName,
+          assetName: manifest.assetName,
+          downloadUrl: manifest.downloadUrl,
+          sizeBytes: manifest.sizeBytes,
+          sha256: manifest.sha256,
+        };
+      }
+    }
+
+    const fileName = (entry?.fileName || entry?.assetName || '').trim();
+    const assetName = (entry?.assetName || fileName.replace(/\s+/g, '.')).trim();
+    const downloadUrl = (
+      entry?.downloadUrl ||
+      (assetName ? `https://github.com/${repo}/releases/download/v${versionStr}/${encodeURIComponent(assetName)}` : '')
+    ).trim();
+
+    if (!fileName || !downloadUrl) return null;
+
+    const matchedTopLevelSha =
+      manifest.sha256 &&
+      (!manifest.fileName || manifest.fileName.toLowerCase() === fileName.toLowerCase())
+        ? manifest.sha256
+        : undefined;
+
+    return {
+      version: versionStr,
+      shortVersion: manifest.shortVersion || versionStr,
+      fileId: `github-public:${versionStr}:${assetName}`,
+      fileName,
+      downloadUrl,
+      sizeBytes: entry?.sizeBytes || manifest.sizeBytes,
+      sha256: entry?.sha256 || matchedTopLevelSha,
+      notes: manifest.notes || undefined,
+      publishedAt: manifest.publishedAt,
+    };
+  }
+
   public async checkForUpdates(manual = false): Promise<AppUpdateState> {
     if (this.isDownloading || this.state.status === 'installing') {
       return this.getState();
@@ -261,95 +339,111 @@ export class DriveAutoUpdater {
     let lastErr = '';
     let needsPrivateToken = false;
 
-    // Always query GitHub Releases (https://github.com/advantuntecnica/advantun-hub/releases/)
+    // 1. Primary (zero API rate limit): direct public GitHub Releases latest.json download
+    // Avoids api.github.com's 60 req/hr per-IP limit when multiple office desktops share one public IP.
     try {
-      const ghHeaders: Record<string, string> = {
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      };
-      if (ghCfg.token) {
-        ghHeaders.Authorization = `Bearer ${ghCfg.token}`;
-      }
-
-      const raw = await fetchText(`https://api.github.com/repos/${repo}/releases/latest`, ghHeaders);
-      const rel = JSON.parse(raw) as GitHubReleaseResponse;
-      const assets = Array.isArray(rel.assets) ? rel.assets : [];
-
-      // If release includes latest.json asset, read sha256 & metadata from it
-      type PlatformManifestEntry = { fileName?: string; sizeBytes?: number; sha256?: string };
-      type ExtendedManifest = Partial<AppUpdateInfo> & {
-        platforms?: {
-          win32?: PlatformManifestEntry;
-          linuxDeb?: PlatformManifestEntry;
-          linuxAppImage?: PlatformManifestEntry;
-        };
-      };
-      let manifestMeta: ExtendedManifest | null = null;
-      const manifestAsset = assets.find((a) => a.name.toLowerCase() === 'latest.json');
-      if (manifestAsset) {
-        try {
-          const mUrl = ghCfg.token ? manifestAsset.url : manifestAsset.browser_download_url || manifestAsset.url;
-          const mHeaders: Record<string, string> = ghCfg.token
-            ? { Authorization: `Bearer ${ghCfg.token}`, Accept: 'application/octet-stream' }
-            : { Accept: 'application/octet-stream' };
-          const mRaw = await fetchText(mUrl, mHeaders);
-          manifestMeta = JSON.parse(mRaw) as ExtendedManifest;
-        } catch {
-          // optional metadata
-        }
-      }
-
-      let installerAsset: GitHubReleaseAsset | undefined;
-      let platformMeta: PlatformManifestEntry | undefined;
-      if (process.platform === 'linux') {
-        const isAppImage = Boolean(process.env.APPIMAGE);
-        const appImageAsset = assets.find((a) => a.name.toLowerCase().endsWith('.appimage'));
-        const debAsset = assets.find((a) => a.name.toLowerCase().endsWith('.deb'));
-        if (isAppImage && appImageAsset) {
-          installerAsset = appImageAsset;
-          platformMeta = manifestMeta?.platforms?.linuxAppImage;
-        } else if (debAsset) {
-          installerAsset = debAsset;
-          platformMeta = manifestMeta?.platforms?.linuxDeb;
-        } else if (appImageAsset) {
-          installerAsset = appImageAsset;
-          platformMeta = manifestMeta?.platforms?.linuxAppImage;
-        }
-      } else {
-        installerAsset =
-          assets.find((a) => a.name.toLowerCase().endsWith('.msi')) ||
-          assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
-        platformMeta = manifestMeta?.platforms?.win32;
-      }
-
-      const matchedTopLevelSha =
-        manifestMeta?.sha256 &&
-        (!manifestMeta.fileName ||
-          manifestMeta.fileName.toLowerCase() === (installerAsset?.name || '').toLowerCase())
-          ? manifestMeta.sha256
-          : undefined;
-
-      const versionStr = (manifestMeta?.version || rel.tag_name || '').trim().replace(/^v/i, '');
-      const downloadUrl = ghCfg.token
-        ? installerAsset?.url
-        : installerAsset?.browser_download_url || installerAsset?.url;
-      if (versionStr && installerAsset && downloadUrl) {
-        parsed = {
-          version: versionStr,
-          shortVersion: manifestMeta?.shortVersion || versionStr,
-          fileId: `github:${installerAsset.id}`,
-          fileName: installerAsset.name,
-          downloadUrl,
-          sizeBytes: installerAsset.size || platformMeta?.sizeBytes || manifestMeta?.sizeBytes,
-          sha256: platformMeta?.sha256 || matchedTopLevelSha,
-          notes: manifestMeta?.notes || (rel.body || '').trim() || undefined,
-          publishedAt: rel.published_at || manifestMeta?.publishedAt,
-        };
-      }
+      const directManifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json?_t=${Date.now()}`;
+      const mRaw = await fetchText(directManifestUrl, { Accept: 'application/json' });
+      const manifest = JSON.parse(mRaw) as ExtendedManifest;
+      parsed = this.pickPlatformFromManifest(manifest, repo);
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
-      if (!ghCfg.token && /HTTP (401|403|404)/.test(lastErr)) {
-        needsPrivateToken = true;
+    }
+
+    // 2. Fallback: GitHub Releases API (used for private repos with token, or if latest.json is absent)
+    if (!parsed) {
+      try {
+        const baseHeaders: Record<string, string> = {
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+        };
+        let usedToken: string | undefined = ghCfg.token;
+        let raw: string;
+        try {
+          const ghHeaders = usedToken ? { ...baseHeaders, Authorization: `Bearer ${usedToken}` } : baseHeaders;
+          raw = await fetchText(`https://api.github.com/repos/${repo}/releases/latest`, ghHeaders);
+        } catch (apiErr) {
+          const apiMsg = apiErr instanceof Error ? apiErr.message : String(apiErr);
+          // If a stale/revoked local token returned 401, retry anonymously for public repos
+          if (usedToken && /HTTP 401/.test(apiMsg)) {
+            usedToken = undefined;
+            raw = await fetchText(`https://api.github.com/repos/${repo}/releases/latest`, baseHeaders);
+          } else {
+            throw apiErr;
+          }
+        }
+
+        const rel = JSON.parse(raw) as GitHubReleaseResponse;
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+
+        let manifestMeta: ExtendedManifest | null = null;
+        const manifestAsset = assets.find((a) => a.name.toLowerCase() === 'latest.json');
+        if (manifestAsset) {
+          try {
+            const mUrl = usedToken ? manifestAsset.url : manifestAsset.browser_download_url || manifestAsset.url;
+            const mHeaders: Record<string, string> = usedToken
+              ? { Authorization: `Bearer ${usedToken}`, Accept: 'application/octet-stream' }
+              : { Accept: 'application/octet-stream' };
+            const mRaw = await fetchText(mUrl, mHeaders);
+            manifestMeta = JSON.parse(mRaw) as ExtendedManifest;
+          } catch {
+            // optional metadata
+          }
+        }
+
+        let installerAsset: GitHubReleaseAsset | undefined;
+        let platformMeta: PlatformManifestEntry | undefined;
+        if (process.platform === 'linux') {
+          const isAppImage = Boolean(process.env.APPIMAGE);
+          const appImageAsset = assets.find((a) => a.name.toLowerCase().endsWith('.appimage'));
+          const debAsset = assets.find((a) => a.name.toLowerCase().endsWith('.deb'));
+          if (isAppImage && appImageAsset) {
+            installerAsset = appImageAsset;
+            platformMeta = manifestMeta?.platforms?.linuxAppImage;
+          } else if (debAsset) {
+            installerAsset = debAsset;
+            platformMeta = manifestMeta?.platforms?.linuxDeb;
+          } else if (appImageAsset) {
+            installerAsset = appImageAsset;
+            platformMeta = manifestMeta?.platforms?.linuxAppImage;
+          }
+        } else {
+          installerAsset =
+            assets.find((a) => a.name.toLowerCase().endsWith('.msi')) ||
+            assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
+          platformMeta = manifestMeta?.platforms?.win32;
+        }
+
+        const matchedTopLevelSha =
+          manifestMeta?.sha256 &&
+          (!manifestMeta.fileName ||
+            manifestMeta.fileName.toLowerCase() === (installerAsset?.name || '').toLowerCase() ||
+            manifestMeta.fileName.replace(/\s+/g, '.').toLowerCase() === (installerAsset?.name || '').toLowerCase())
+            ? manifestMeta.sha256
+            : undefined;
+
+        const versionStr = (manifestMeta?.version || rel.tag_name || '').trim().replace(/^v/i, '');
+        const downloadUrl = usedToken
+          ? installerAsset?.url
+          : installerAsset?.browser_download_url || installerAsset?.url;
+        if (versionStr && installerAsset && downloadUrl) {
+          parsed = {
+            version: versionStr,
+            shortVersion: manifestMeta?.shortVersion || versionStr,
+            fileId: usedToken ? `github:${installerAsset.id}` : `github-public:${installerAsset.id}`,
+            fileName: installerAsset.name,
+            downloadUrl,
+            sizeBytes: installerAsset.size || platformMeta?.sizeBytes || manifestMeta?.sizeBytes,
+            sha256: platformMeta?.sha256 || matchedTopLevelSha,
+            notes: manifestMeta?.notes || (rel.body || '').trim() || undefined,
+            publishedAt: rel.published_at || manifestMeta?.publishedAt,
+          };
+        }
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+        if (!ghCfg.token && /HTTP (401|404)/.test(lastErr)) {
+          needsPrivateToken = true;
+        }
       }
     }
 
@@ -543,12 +637,15 @@ export class DriveAutoUpdater {
     destPath: string,
     expectedSize: number,
   ): Promise<void> {
+    const isGitHubApiUrl = /^https:\/\/api\.github\.com\//i.test(assetUrl);
     const headers: Record<string, string> = {
       Accept: 'application/octet-stream',
-      'X-GitHub-Api-Version': '2022-11-28',
     };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    if (isGitHubApiUrl) {
+      headers['X-GitHub-Api-Version'] = '2022-11-28';
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
     }
     const res = await getRequest(assetUrl, 0, headers);
 

@@ -164,28 +164,53 @@ jobs:
           DEFAULT_NOTES="Advantun Hub ${TAG} — Instaladores para Windows (.msi) y Linux (.deb / .AppImage) con The Dude 7.14.3, WinBox 4.5, WinBox 3.41 y PuTTY incluidos."
           NOTES="${INPUT_NOTES:-$DEFAULT_NOTES}"
 
+          UPLOAD_FILES=()
+          [[ -n "$MSI_PATH" ]] && UPLOAD_FILES+=("$MSI_PATH")
+          [[ -n "$DEB_PATH" ]] && UPLOAD_FILES+=("$DEB_PATH")
+          [[ -n "$APPIMAGE_PATH" ]] && UPLOAD_FILES+=("$APPIMAGE_PATH")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
+            gh release edit "$TAG" --title "Advantun Hub $TAG" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "${UPLOAD_FILES[@]}" --title "Advantun Hub $TAG" --notes "$NOTES" --latest
+          fi
+
+          gh release view "$TAG" --json assets > dist-release/gh-assets.json
+
           node -e '
             const fs = require("fs");
             const path = require("path");
             const crypto = require("crypto");
 
-            const [outPath, version, notes, msiPath, debPath, appImagePath] = process.argv.slice(1);
+            const [outPath, assetsJsonPath, repo, tag, version, notes, msiPath, debPath, appImagePath] = process.argv.slice(1);
             const parts = version.split(".");
             const shortVersion = parts[2] === "0" ? `${parts[0]}.${parts[1]}` : version;
+            const ghAssets = JSON.parse(fs.readFileSync(assetsJsonPath, "utf8")).assets || [];
 
-            const statHash = (p) => {
+            const findAsset = (ext) => ghAssets.find((a) => String(a.name || "").toLowerCase().endsWith(ext));
+
+            const statHash = (p, ext) => {
               if (!p || !fs.existsSync(p)) return undefined;
               const hash = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+              const localName = path.basename(p);
+              const ghAsset = findAsset(ext);
+              const assetName = (ghAsset && ghAsset.name) || localName.replace(/\s+/g, ".");
+              const downloadUrl =
+                (ghAsset && ghAsset.url) ||
+                `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(assetName)}`;
               return {
-                fileName: path.basename(p),
+                fileName: localName,
+                assetName,
+                downloadUrl,
                 sizeBytes: fs.statSync(p).size,
                 sha256: hash,
               };
             };
 
-            const win32 = statHash(msiPath);
-            const linuxDeb = statHash(debPath);
-            const linuxAppImage = statHash(appImagePath);
+            const win32 = statHash(msiPath, ".msi");
+            const linuxDeb = statHash(debPath, ".deb");
+            const linuxAppImage = statHash(appImagePath, ".appimage");
             const platforms = {};
             if (win32) platforms.win32 = win32;
             if (linuxDeb) platforms.linuxDeb = linuxDeb;
@@ -202,17 +227,6 @@ jobs:
             };
             fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
             console.log("Generated latest.json:\n" + JSON.stringify(manifest, null, 2));
-          ' "dist-release/latest.json" "$VERSION" "$NOTES" "$MSI_PATH" "$DEB_PATH" "$APPIMAGE_PATH"
+          ' "dist-release/latest.json" "dist-release/gh-assets.json" "${GITHUB_REPOSITORY}" "$TAG" "$VERSION" "$NOTES" "$MSI_PATH" "$DEB_PATH" "$APPIMAGE_PATH"
 
-          UPLOAD_FILES=()
-          [[ -n "$MSI_PATH" ]] && UPLOAD_FILES+=("$MSI_PATH")
-          [[ -n "$DEB_PATH" ]] && UPLOAD_FILES+=("$DEB_PATH")
-          [[ -n "$APPIMAGE_PATH" ]] && UPLOAD_FILES+=("$APPIMAGE_PATH")
-          UPLOAD_FILES+=("dist-release/latest.json")
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
-            gh release edit "$TAG" --title "Advantun Hub $TAG" --notes "$NOTES" --latest
-          else
-            gh release create "$TAG" "${UPLOAD_FILES[@]}" --title "Advantun Hub $TAG" --notes "$NOTES" --latest
-          fi
+          gh release upload "$TAG" "dist-release/latest.json" --clobber
