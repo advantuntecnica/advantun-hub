@@ -37,24 +37,6 @@ jobs:
       - name: Build native Linux X11 window embedding host (EmbedHostLinux)
         run: npm run build:linux-host
 
-      - name: Write optional GitHub updater config
-        env:
-          UPDATER_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            const token = (process.env.UPDATER_TOKEN || "").trim();
-            if (!token) {
-              console.log("UPDATER_GITHUB_TOKEN secret not set; skipping updater-config.json");
-              process.exit(0);
-            }
-            fs.writeFileSync(
-              "assets/updater-config.json",
-              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token }, null, 2) + "\n",
-              "utf8"
-            );
-          '
-
       - name: Prepare bundled tools for Linux (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY)
         run: node scripts/prepare-bundled-tools.mjs --platform linux
 
@@ -90,25 +72,6 @@ jobs:
 
       - name: Install npm dependencies
         run: npm ci
-
-      - name: Write optional GitHub updater config
-        env:
-          UPDATER_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          node -e '
-            const fs = require("fs");
-            const token = (process.env.UPDATER_TOKEN || "").trim();
-            if (!token) {
-              console.log("UPDATER_GITHUB_TOKEN secret not set; skipping updater-config.json");
-              process.exit(0);
-            }
-            fs.writeFileSync(
-              "assets/updater-config.json",
-              JSON.stringify({ repo: "advantuntecnica/advantun-hub", token }, null, 2) + "\n",
-              "utf8"
-            );
-          '
 
       - name: Prepare bundled tools for Windows (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY)
         run: node scripts/prepare-bundled-tools.mjs --platform win32

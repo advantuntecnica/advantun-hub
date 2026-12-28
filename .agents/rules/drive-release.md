@@ -1,12 +1,19 @@
-# Publicación automática de releases de Advantun Hub en GitHub Privado
+---
+trigger: always_on
+---
 
-A partir de la migración a GitHub, **ya no se suben releases a Google Drive**. Cada vez que se realicen cambios o el usuario pida generar/compilar un nuevo release de **Advantun Hub**:
+# Publicación automática de releases de Advantun Hub en Google Drive
 
-1. Incrementá el número de versión en `package.json` (por ejemplo `1.7.0` → `1.7.1`, o minor `1.8.0` si son varias funciones nuevas) antes de compilar.
-2. Ejecutá `scripts/publish-github-release.ps1 -Notes "Resumen breve"` (o compilá con `npm run build` + `npx electron-builder --config.electronDist="node_modules/electron/dist"` y luego `scripts/publish-github-release.ps1 -SkipBuild -Notes "..."`).
-3. El script:
-   - Copia el token de solo lectura `.github-updater.local.json` (ignorado por Git) a `assets/updater-config.json` (ignorado por Git) para que el `.msi` pueda consultar actualizaciones en el repo privado `advantuntecnica/advantun-hub`.
-   - Hace `git add`, `git commit` y `git push origin main` al repositorio privado.
-   - Publica el GitHub Release `vX.X.X` adjuntando `release/Advantun Hub X.X.X.msi` y `latest.json` (con SHA-256), para que todas las PCs reciban la actualización automática dentro de la app.
-4. **NUNCA** commitees `.github-updater.local.json` ni `assets/updater-config.json` en Git.
-5. Al finalizar, pasale al usuario tanto la ruta local del `.msi` como el enlace directo del Release en GitHub.
+**Google Drive es el único canal oficial de releases y auto-actualizaciones de Advantun Hub.** GitHub Releases quedó obsoleto a partir de `v1.8.4`.
+
+Cada vez que el usuario pida generar/compilar un nuevo release de **Advantun Hub**:
+
+1. Incrementá el número de versión en `package.json` (por ejemplo `1.8.4` → `1.8.5` para patch/fix, o `1.9.0` para funciones nuevas) antes de compilar.
+2. Publicá los instaladores en Google Drive dentro de la carpeta padre configurada en `.drive-release.json` (`Advantun Hub Releases`, ID `1o8lLD3YBTq7InP2zp3Lo2aTl2f29YeoK`), creando o reutilizando la subcarpeta `Advantun Hub release vX.X.X` (o `vX.X` si patch es `0`):
+   - **Windows (`.msi`)**: ejecutá `scripts/publish-drive-release.ps1 -Notes "Resumen breve"` (o `-SkipBuild` si ya compilaste).
+   - **Linux (`.deb` + `.AppImage`)**: ejecutá `scripts/publish-drive-release.sh --notes "Resumen breve"` (o `--skip-build` si ya compilaste).
+3. Ambos scripts actualizan **en el lugar** (sin borrar ni recrear) el archivo permanente `latest.json` (`manifestFileId`: `1LPLxlCLo_4Ek_Ub4pxxz9VmE074ulj5C`) usando `gdrive mutate update ... --mime-type application/json`, manteniendo:
+   - Los campos de nivel superior de Windows (`version`, `shortVersion`, `fileId`, `fileName`, `downloadUrl`, `sizeBytes`, `sha256`, `notes`, `publishedAt`) para retrocompatibilidad con versiones `<= v1.6.5`.
+   - El mapa multiplataforma `platforms.{win32,linuxDeb,linuxAppImage}` con `fileId`, `fileName`, `downloadUrl`, `sizeBytes` y `sha256` en Google Drive.
+4. No vuelvas a publicar releases en GitHub ni commitees tokens locales.
+5. Al finalizar, pasale al usuario tanto la ruta local de los instaladores como el enlace directo de la carpeta de Google Drive de ese release.

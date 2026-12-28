@@ -9,80 +9,21 @@ import path from 'path';
 import { tr } from '../shared/i18n';
 import type { AppLanguage, AppToastEvent, AppUpdateInfo, AppUpdateState } from '../shared/types';
 
-/** GitHub repository for Advantun Hub releases. */
-export const GITHUB_RELEASE_REPO = 'advantuntecnica/advantun-hub';
-export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_RELEASE_REPO}/releases`;
-
-interface GitHubUpdaterConfig {
-  repo: string;
-  token?: string;
-}
-
-function loadGitHubUpdaterConfig(): GitHubUpdaterConfig {
-  const userDataDir = (() => {
-    try {
-      return app.getPath('userData');
-    } catch {
-      return '';
-    }
-  })();
-
-  const candidates = [
-    userDataDir ? path.join(userDataDir, 'updater-config.json') : '',
-    path.join(process.resourcesPath || '', 'assets', 'updater-config.json'),
-    path.join(__dirname, '..', '..', 'assets', 'updater-config.json'),
-    path.join(__dirname, '..', '..', '.github-updater.local.json'),
-  ];
-
-  for (const p of candidates) {
-    try {
-      if (p && fs.existsSync(p)) {
-        const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as Partial<GitHubUpdaterConfig>;
-        if (parsed && typeof parsed.token === 'string' && parsed.token.trim()) {
-          return {
-            repo: (parsed.repo || GITHUB_RELEASE_REPO).trim(),
-            token: parsed.token.trim(),
-          };
-        }
-      }
-    } catch {
-      // ignore invalid config
-    }
-  }
-
-  const envToken = (process.env.ADVANTUN_GITHUB_TOKEN || '').trim();
-  return {
-    repo: GITHUB_RELEASE_REPO,
-    token: envToken || undefined,
-  };
-}
-
-interface GitHubReleaseAsset {
-  id: number;
-  name: string;
-  url: string;
-  size: number;
-  browser_download_url: string;
-}
-
-interface GitHubReleaseResponse {
-  tag_name?: string;
-  name?: string;
-  body?: string;
-  published_at?: string;
-  assets?: GitHubReleaseAsset[];
-}
+/** Permanent Google Drive file ID of `latest.json` inside the public `Advantun Hub Releases` folder. */
+export const DRIVE_MANIFEST_FILE_ID = '1LPLxlCLo_4Ek_Ub4pxxz9VmE074ulj5C';
+/** Permanent Google Drive folder ID of `Advantun Hub Releases`. */
+export const DRIVE_RELEASES_FOLDER_ID = '1o8lLD3YBTq7InP2zp3Lo2aTl2f29YeoK';
+export const DRIVE_RELEASES_URL = `https://drive.google.com/drive/folders/${DRIVE_RELEASES_FOLDER_ID}`;
 
 interface PlatformManifestEntry {
+  fileId?: string;
   fileName?: string;
-  assetName?: string;
   downloadUrl?: string;
   sizeBytes?: number;
   sha256?: string;
 }
 
-interface ExtendedManifest extends Partial<AppUpdateInfo> {
-  assetName?: string;
+interface DriveManifest extends Partial<AppUpdateInfo> {
   platforms?: {
     win32?: PlatformManifestEntry;
     linuxDeb?: PlatformManifestEntry;
@@ -91,8 +32,28 @@ interface ExtendedManifest extends Partial<AppUpdateInfo> {
 }
 
 const CHECK_INITIAL_DELAY_MS = 8_000;
-const CHECK_INTERVAL_MS = 5 * 60 * 1000; // every 5 minutes
+const CHECK_INTERVAL_MS = 3 * 60 * 1000; // every 3 minutes
 const MAX_REDIRECTS = 8;
+
+export function buildDriveDownloadUrl(fileId: string): string {
+  return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+}
+
+export function extractDriveFileIdFromUrl(url: string): string {
+  const raw = (url || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    const qId = parsed.searchParams.get('id');
+    if (qId && qId.trim()) return qId.trim();
+    const pathMatch = parsed.pathname.match(/\/d\/([A-Za-z0-9_-]+)/);
+    if (pathMatch) return pathMatch[1];
+  } catch {
+    const match = raw.match(/[?&]id=([A-Za-z0-9_-]+)/) || raw.match(/\/d\/([A-Za-z0-9_-]+)/);
+    if (match) return match[1];
+  }
+  return '';
+}
 
 function parseSemver(v: string): [number, number, number] {
   const clean = (v || '').trim().replace(/^v/i, '');
@@ -114,11 +75,7 @@ export function isNewerVersion(remote: string, current: string): boolean {
   return false;
 }
 
-function getRequest(
-  url: string,
-  redirects = 0,
-  extraHeaders?: Record<string, string>,
-): Promise<http.IncomingMessage> {
+function getRequest(url: string, redirects = 0): Promise<http.IncomingMessage> {
   return new Promise((resolve, reject) => {
     if (redirects > MAX_REDIRECTS) {
       reject(new Error('Too many HTTP redirects'));
@@ -126,18 +83,16 @@ function getRequest(
     }
     const parsed = new URL(url);
     const mod = parsed.protocol === 'http:' ? http : https;
-    const headers: Record<string, string> = {
-      'User-Agent': 'AdvantunHub-Updater/2.2',
-      'Cache-Control': 'no-cache',
-      Pragma: 'no-cache',
-      ...(extraHeaders || {}),
-    };
     const req = mod.get(
       {
         hostname: parsed.hostname,
         port: parsed.port || undefined,
         path: `${parsed.pathname}${parsed.search}`,
-        headers,
+        headers: {
+          'User-Agent': 'AdvantunHub-Updater/3.0',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
+        },
         timeout: 25_000,
       },
       (res) => {
@@ -145,25 +100,11 @@ function getRequest(
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
           const nextUrl = new URL(res.headers.location, url).toString();
-          // CRITICAL: when GitHub redirects a private asset download to S3/objects.githubusercontent.com,
-          // drop Authorization so pre-signed S3 URLs don't reject with HTTP 400.
-          const nextHost = new URL(nextUrl).hostname.toLowerCase();
-          let nextHeaders = extraHeaders;
-          if (extraHeaders && nextHost !== parsed.hostname.toLowerCase()) {
-            const copy = { ...extraHeaders };
-            delete copy['Authorization'];
-            delete copy['authorization'];
-            nextHeaders = copy;
-          }
-          getRequest(nextUrl, redirects + 1, nextHeaders).then(resolve, reject);
+          getRequest(nextUrl, redirects + 1).then(resolve, reject);
           return;
         }
         if (status < 200 || status >= 300) {
           res.resume();
-          if (status === 403 && String(res.headers['x-ratelimit-remaining'] || '') === '0') {
-            reject(new Error('HTTP 403 (GitHub API rate limit exceeded)'));
-            return;
-          }
           reject(new Error(`HTTP ${status}`));
           return;
         }
@@ -177,8 +118,8 @@ function getRequest(
   });
 }
 
-function fetchText(url: string, extraHeaders?: Record<string, string>): Promise<string> {
-  return getRequest(url, 0, extraHeaders).then(
+function fetchText(url: string): Promise<string> {
+  return getRequest(url).then(
     (res) =>
       new Promise<string>((resolve, reject) => {
         const chunks: Buffer[] = [];
@@ -187,6 +128,82 @@ function fetchText(url: string, extraHeaders?: Record<string, string>): Promise<
         res.on('error', reject);
       }),
   );
+}
+
+function decodeHtmlAttr(val: string): string {
+  return val
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function parseHtmlAttributes(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRegex.exec(tag)) !== null) {
+    attrs[m[1].toLowerCase()] = decodeHtmlAttr(m[2] ?? m[3] ?? m[4] ?? '');
+  }
+  return attrs;
+}
+
+export function extractDriveConfirmUrl(html: string, fallbackFileId: string): string | null {
+  // Prioritize id="download-form" if present, otherwise inspect all <form> tags
+  const forms: Array<{ attrs: Record<string, string>; body: string }> = [];
+  const formRegex = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let fm: RegExpExecArray | null;
+  while ((fm = formRegex.exec(html)) !== null) {
+    forms.push({ attrs: parseHtmlAttributes(fm[1]), body: fm[2] });
+  }
+
+  const orderedForms = [
+    ...forms.filter((f) => (f.attrs.id || '').toLowerCase() === 'download-form'),
+    ...forms.filter((f) => (f.attrs.id || '').toLowerCase() !== 'download-form'),
+  ];
+
+  for (const form of orderedForms) {
+    const action = form.attrs.action;
+    if (!action) continue;
+    let url: URL;
+    try {
+      url = new URL(action, 'https://drive.usercontent.google.com/download');
+    } catch {
+      continue;
+    }
+
+    const inputRegex = /<input\b([^>]*)>/gi;
+    let im: RegExpExecArray | null;
+    while ((im = inputRegex.exec(form.body)) !== null) {
+      const iAttrs = parseHtmlAttributes(im[1]);
+      if (iAttrs.name && iAttrs.value !== undefined) {
+        url.searchParams.set(iAttrs.name, iAttrs.value);
+      }
+    }
+
+    if (!url.searchParams.get('id') && fallbackFileId) {
+      url.searchParams.set('id', fallbackFileId);
+    }
+    if (!url.searchParams.get('export')) {
+      url.searchParams.set('export', 'download');
+    }
+    if (!url.searchParams.get('confirm')) {
+      url.searchParams.set('confirm', 't');
+    }
+    return url.toString();
+  }
+
+  const confirmMatch = html.match(/confirm=([0-9A-Za-z_-]+)/i);
+  if (confirmMatch && fallbackFileId) {
+    const url = new URL('https://drive.usercontent.google.com/download');
+    url.searchParams.set('id', fallbackFileId);
+    url.searchParams.set('export', 'download');
+    url.searchParams.set('confirm', confirmMatch[1]);
+    return url.toString();
+  }
+
+  return null;
 }
 
 export class DriveAutoUpdater {
@@ -268,7 +285,7 @@ export class DriveAutoUpdater {
     }
   }
 
-  private pickPlatformFromManifest(manifest: ExtendedManifest, repo: string): AppUpdateInfo | null {
+  private pickPlatformFromManifest(manifest: DriveManifest): AppUpdateInfo | null {
     const versionStr = (manifest.version || '').trim().replace(/^v/i, '');
     if (!versionStr) return null;
 
@@ -283,13 +300,25 @@ export class DriveAutoUpdater {
         entry = deb;
       } else if (appImage) {
         entry = appImage;
+      } else if (
+        manifest.fileName &&
+        /\.(deb|appimage)$/i.test(manifest.fileName) &&
+        (manifest.fileId || manifest.downloadUrl)
+      ) {
+        entry = {
+          fileId: manifest.fileId,
+          fileName: manifest.fileName,
+          downloadUrl: manifest.downloadUrl,
+          sizeBytes: manifest.sizeBytes,
+          sha256: manifest.sha256,
+        };
       }
     } else {
       entry = manifest.platforms?.win32;
-      if (!entry && manifest.fileName && /\.(msi|exe)$/i.test(manifest.fileName)) {
+      if (!entry && (manifest.fileId || manifest.downloadUrl)) {
         entry = {
-          fileName: manifest.fileName,
-          assetName: manifest.assetName,
+          fileId: manifest.fileId,
+          fileName: manifest.fileName || `Advantun Hub ${versionStr}.msi`,
           downloadUrl: manifest.downloadUrl,
           sizeBytes: manifest.sizeBytes,
           sha256: manifest.sha256,
@@ -297,12 +326,15 @@ export class DriveAutoUpdater {
       }
     }
 
-    const fileName = (entry?.fileName || entry?.assetName || '').trim();
-    const assetName = (entry?.assetName || fileName.replace(/\s+/g, '.')).trim();
-    const downloadUrl = (
-      entry?.downloadUrl ||
-      (assetName ? `https://github.com/${repo}/releases/download/v${versionStr}/${encodeURIComponent(assetName)}` : '')
+    if (!entry) return null;
+
+    const rawUrl = (entry.downloadUrl || '').trim();
+    const fileId = (entry.fileId || extractDriveFileIdFromUrl(rawUrl) || '').trim();
+    const fileName = (
+      entry.fileName ||
+      (process.platform === 'linux' ? '' : `Advantun Hub ${versionStr}.msi`)
     ).trim();
+    const downloadUrl = (rawUrl || (fileId ? buildDriveDownloadUrl(fileId) : '')).trim();
 
     if (!fileName || !downloadUrl) return null;
 
@@ -315,13 +347,13 @@ export class DriveAutoUpdater {
     return {
       version: versionStr,
       shortVersion: manifest.shortVersion || versionStr,
-      fileId: `github-public:${versionStr}:${assetName}`,
+      fileId: fileId || `drive:${versionStr}:${fileName}`,
       fileName,
       downloadUrl,
-      sizeBytes: entry?.sizeBytes || manifest.sizeBytes,
-      sha256: entry?.sha256 || matchedTopLevelSha,
-      notes: manifest.notes || undefined,
-      publishedAt: manifest.publishedAt,
+      sizeBytes: typeof entry.sizeBytes === 'number' ? entry.sizeBytes : manifest.sizeBytes,
+      sha256: entry.sha256 || matchedTopLevelSha,
+      notes: typeof manifest.notes === 'string' && manifest.notes.trim() ? manifest.notes : undefined,
+      publishedAt: typeof manifest.publishedAt === 'string' ? manifest.publishedAt : undefined,
     };
   }
 
@@ -333,132 +365,41 @@ export class DriveAutoUpdater {
     const lang = this.getLanguage();
     this.setState({ status: 'checking', error: undefined });
 
-    const ghCfg = loadGitHubUpdaterConfig();
-    const repo = ghCfg.repo || GITHUB_RELEASE_REPO;
+    const ts = Date.now();
+    const urls = [
+      `https://drive.usercontent.google.com/download?id=${DRIVE_MANIFEST_FILE_ID}&export=download&confirm=t&_t=${ts}`,
+      `https://drive.google.com/uc?export=download&id=${DRIVE_MANIFEST_FILE_ID}&_t=${ts}`,
+    ];
+
     let parsed: AppUpdateInfo | null = null;
     let lastErr = '';
-    let needsPrivateToken = false;
 
-    // 1. Primary (zero API rate limit): direct public GitHub Releases latest.json download
-    // Avoids api.github.com's 60 req/hr per-IP limit when multiple office desktops share one public IP.
-    try {
-      const directManifestUrl = `https://github.com/${repo}/releases/latest/download/latest.json?_t=${Date.now()}`;
-      const mRaw = await fetchText(directManifestUrl, { Accept: 'application/json' });
-      const manifest = JSON.parse(mRaw) as ExtendedManifest;
-      parsed = this.pickPlatformFromManifest(manifest, repo);
-    } catch (err) {
-      lastErr = err instanceof Error ? err.message : String(err);
-    }
-
-    // 2. Fallback: GitHub Releases API (used for private repos with token, or if latest.json is absent)
-    if (!parsed) {
+    for (const url of urls) {
       try {
-        const baseHeaders: Record<string, string> = {
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-        };
-        let usedToken: string | undefined = ghCfg.token;
-        let raw: string;
-        try {
-          const ghHeaders = usedToken ? { ...baseHeaders, Authorization: `Bearer ${usedToken}` } : baseHeaders;
-          raw = await fetchText(`https://api.github.com/repos/${repo}/releases/latest`, ghHeaders);
-        } catch (apiErr) {
-          const apiMsg = apiErr instanceof Error ? apiErr.message : String(apiErr);
-          // If a stale/revoked local token returned 401, retry anonymously for public repos
-          if (usedToken && /HTTP 401/.test(apiMsg)) {
-            usedToken = undefined;
-            raw = await fetchText(`https://api.github.com/repos/${repo}/releases/latest`, baseHeaders);
-          } else {
-            throw apiErr;
-          }
+        const raw = await fetchText(url);
+        const trimmed = raw.trim();
+        if (!trimmed.startsWith('{')) {
+          lastErr = 'Manifest response is not JSON';
+          continue;
         }
-
-        const rel = JSON.parse(raw) as GitHubReleaseResponse;
-        const assets = Array.isArray(rel.assets) ? rel.assets : [];
-
-        let manifestMeta: ExtendedManifest | null = null;
-        const manifestAsset = assets.find((a) => a.name.toLowerCase() === 'latest.json');
-        if (manifestAsset) {
-          try {
-            const mUrl = usedToken ? manifestAsset.url : manifestAsset.browser_download_url || manifestAsset.url;
-            const mHeaders: Record<string, string> = usedToken
-              ? { Authorization: `Bearer ${usedToken}`, Accept: 'application/octet-stream' }
-              : { Accept: 'application/octet-stream' };
-            const mRaw = await fetchText(mUrl, mHeaders);
-            manifestMeta = JSON.parse(mRaw) as ExtendedManifest;
-          } catch {
-            // optional metadata
-          }
+        const manifest = JSON.parse(trimmed) as DriveManifest;
+        const candidate = this.pickPlatformFromManifest(manifest);
+        if (candidate) {
+          parsed = candidate;
+          break;
         }
-
-        let installerAsset: GitHubReleaseAsset | undefined;
-        let platformMeta: PlatformManifestEntry | undefined;
-        if (process.platform === 'linux') {
-          const isAppImage = Boolean(process.env.APPIMAGE);
-          const appImageAsset = assets.find((a) => a.name.toLowerCase().endsWith('.appimage'));
-          const debAsset = assets.find((a) => a.name.toLowerCase().endsWith('.deb'));
-          if (isAppImage && appImageAsset) {
-            installerAsset = appImageAsset;
-            platformMeta = manifestMeta?.platforms?.linuxAppImage;
-          } else if (debAsset) {
-            installerAsset = debAsset;
-            platformMeta = manifestMeta?.platforms?.linuxDeb;
-          } else if (appImageAsset) {
-            installerAsset = appImageAsset;
-            platformMeta = manifestMeta?.platforms?.linuxAppImage;
-          }
-        } else {
-          installerAsset =
-            assets.find((a) => a.name.toLowerCase().endsWith('.msi')) ||
-            assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
-          platformMeta = manifestMeta?.platforms?.win32;
-        }
-
-        const matchedTopLevelSha =
-          manifestMeta?.sha256 &&
-          (!manifestMeta.fileName ||
-            manifestMeta.fileName.toLowerCase() === (installerAsset?.name || '').toLowerCase() ||
-            manifestMeta.fileName.replace(/\s+/g, '.').toLowerCase() === (installerAsset?.name || '').toLowerCase())
-            ? manifestMeta.sha256
-            : undefined;
-
-        const versionStr = (manifestMeta?.version || rel.tag_name || '').trim().replace(/^v/i, '');
-        const downloadUrl = usedToken
-          ? installerAsset?.url
-          : installerAsset?.browser_download_url || installerAsset?.url;
-        if (versionStr && installerAsset && downloadUrl) {
-          parsed = {
-            version: versionStr,
-            shortVersion: manifestMeta?.shortVersion || versionStr,
-            fileId: usedToken ? `github:${installerAsset.id}` : `github-public:${installerAsset.id}`,
-            fileName: installerAsset.name,
-            downloadUrl,
-            sizeBytes: installerAsset.size || platformMeta?.sizeBytes || manifestMeta?.sizeBytes,
-            sha256: platformMeta?.sha256 || matchedTopLevelSha,
-            notes: manifestMeta?.notes || (rel.body || '').trim() || undefined,
-            publishedAt: rel.published_at || manifestMeta?.publishedAt,
-          };
-        }
+        lastErr = 'No compatible installer entry in manifest';
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);
-        if (!ghCfg.token && /HTTP (401|404)/.test(lastErr)) {
-          needsPrivateToken = true;
-        }
       }
     }
 
     if (!parsed) {
-      const errMsg = needsPrivateToken
-        ? tr(
-            lang,
-            `El repositorio ${repo} es privado y falta el token de actualización (updater-config.json). Descargá el release desde ${GITHUB_RELEASES_URL}`,
-            `Repository ${repo} is private and missing the updater token (updater-config.json). Download releases from ${GITHUB_RELEASES_URL}`,
-          )
-        : tr(
-            lang,
-            `No se pudo verificar actualizaciones en GitHub Releases (${lastErr || 'sin conexión'}).`,
-            `Could not check GitHub Releases for updates (${lastErr || 'offline'}).`,
-          );
+      const errMsg = tr(
+        lang,
+        `No se pudo verificar actualizaciones en Google Drive (${lastErr || 'sin conexión'}).`,
+        `Could not check Google Drive for updates (${lastErr || 'offline'}).`,
+      );
       this.setState({
         status: manual ? 'error' : 'idle',
         error: manual ? errMsg : undefined,
@@ -548,8 +489,7 @@ export class DriveAutoUpdater {
     });
 
     try {
-      const ghCfg = loadGitHubUpdaterConfig();
-      await this.downloadFileFromGitHub(info.downloadUrl, ghCfg.token, tempPath, info.sizeBytes || 0);
+      await this.downloadFileFromDrive(info.downloadUrl, info.fileId, tempPath, info.sizeBytes || 0);
 
       // Verify binary header: OLE2 for .msi, '!<arch>\n' for .deb, ELF for .AppImage, PE ('MZ') for .exe
       const fd = fs.openSync(tempPath, 'r');
@@ -567,8 +507,8 @@ export class DriveAutoUpdater {
         throw new Error(
           tr(
             lang,
-            `El archivo descargado no es un instalador .${ext} válido.`,
-            `Downloaded file is not a valid .${ext} installer.`,
+            `El archivo descargado no es un instalador .${ext} válido (verificá que el enlace público de Google Drive esté habilitado).`,
+            `Downloaded file is not a valid .${ext} installer (verify the Google Drive public link is enabled).`,
           ),
         );
       }
@@ -631,23 +571,33 @@ export class DriveAutoUpdater {
     }
   }
 
-  private async downloadFileFromGitHub(
-    assetUrl: string,
-    token: string | undefined,
+  private async downloadFileFromDrive(
+    url: string,
+    fileId: string,
     destPath: string,
     expectedSize: number,
+    allowHtmlRetry = true,
   ): Promise<void> {
-    const isGitHubApiUrl = /^https:\/\/api\.github\.com\//i.test(assetUrl);
-    const headers: Record<string, string> = {
-      Accept: 'application/octet-stream',
-    };
-    if (isGitHubApiUrl) {
-      headers['X-GitHub-Api-Version'] = '2022-11-28';
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
+    const res = await getRequest(url);
+    const contentType = String(res.headers['content-type'] || '').toLowerCase();
+
+    if (contentType.includes('text/html')) {
+      if (allowHtmlRetry) {
+        const html = await new Promise<string>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+          res.on('error', reject);
+        });
+        const confirmUrl = extractDriveConfirmUrl(html, extractDriveFileIdFromUrl(url) || fileId);
+        if (confirmUrl) {
+          return this.downloadFileFromDrive(confirmUrl, fileId, destPath, expectedSize, false);
+        }
+      } else {
+        res.resume();
       }
+      throw new Error('Google Drive returned HTML instead of the installer file (verify public link permissions).');
     }
-    const res = await getRequest(assetUrl, 0, headers);
 
     const headerLen = parseInt(String(res.headers['content-length'] || '0'), 10);
     const totalBytes = headerLen > 0 ? headerLen : expectedSize;

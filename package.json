@@ -1,6 +1,6 @@
 {
   "name": "advantun-hub",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "desktopName": "advantun-hub.desktop",
   "description": "Advantun Hub - Centro de trabajo unificado para Windows y Linux",
   "main": "dist-electron/electron/main.js",
@@ -22,7 +22,10 @@
     "dist:win": "npm run prepare:tools:win && npm run build && electron-builder --win",
     "dist:linux": "npm run build:linux-host && npm run prepare:tools:linux && npm run build && electron-builder --linux",
     "release:drive": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -BumpMinor",
-    "release:drive:current": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -SkipBuild"
+    "release:drive:patch": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -BumpPatch",
+    "release:drive:current": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish-drive-release.ps1 -SkipBuild",
+    "release:drive:linux": "bash scripts/publish-drive-release.sh",
+    "release:drive:linux:current": "bash scripts/publish-drive-release.sh --skip-build"
   },
   "build": {
     "appId": "com.advantun.hub",
