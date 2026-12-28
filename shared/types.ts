@@ -1,4 +1,4 @@
-export type LocalToolKind = 'winbox4' | 'winbox3' | 'putty' | 'thedude' | 'custom';
+export type LocalToolKind = 'winbox4' | 'winbox3' | 'putty' | 'thedude' | 'anydesk' | 'custom';
 export type AppLanguage = 'es' | 'en';
 export type VaultProfileType = 'both' | 'user' | 'pass';
 export type NotificationSoundStyle =

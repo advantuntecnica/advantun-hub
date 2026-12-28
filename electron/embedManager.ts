@@ -713,25 +713,27 @@ export class EmbedManager {
     const adoptHint =
       tool.kind === 'putty'
         ? 'putty'
-        : tool.kind === 'thedude'
-          ? isWin
-            ? ''
-            : 'thedude'
-          : tool.kind === 'winbox3'
+        : tool.kind === 'anydesk' || /^anydesk/i.test(path.basename(exePath || ''))
+          ? 'anydesk'
+          : tool.kind === 'thedude'
             ? isWin
               ? ''
-              : 'winbox3'
-            : tool.kind === 'winbox4'
+              : 'thedude'
+            : tool.kind === 'winbox3'
               ? isWin
                 ? ''
-                : 'winbox4'
-              : tool.id === '__outlook_native__' || /outlook|olk/i.test(path.basename(exePath || '')) || /OutlookForWindows/i.test(exePath)
-                ? 'outlook'
-                : /whatsapp/i.test(path.basename(exePath || '')) || /WhatsApp/i.test(exePath) || /whatsapp/i.test(tool.name || '')
-                  ? 'whatsapp'
-                  : isLinuxWineExe
-                    ? `exe:${path.basename(exePath)}`
-                    : '';
+                : 'winbox3'
+              : tool.kind === 'winbox4'
+                ? isWin
+                  ? ''
+                  : 'winbox4'
+                : tool.id === '__outlook_native__' || /outlook|olk/i.test(path.basename(exePath || '')) || /OutlookForWindows/i.test(exePath)
+                  ? 'outlook'
+                  : /whatsapp/i.test(path.basename(exePath || '')) || /WhatsApp/i.test(exePath) || /whatsapp/i.test(tool.name || '')
+                    ? 'whatsapp'
+                    : isLinuxWineExe
+                      ? `exe:${path.basename(exePath)}`
+                      : '';
 
     const linuxEnv = !isWin ? buildLinuxX11Env() : undefined;
 
@@ -810,9 +812,9 @@ export class EmbedManager {
       this.sendLine(`EMBED|${id}|${parentHwnd}|${launchedPid}|${rectStr}|1${adoptHint ? `|${adoptHint}` : ''}`);
 
       child.on('error', () => {});
-      // For multi-process / launcher-stub apps (Outlook MSIX olk.exe, WhatsApp Store, PuTTY, Wine .exe on Linux),
+      // For multi-process / launcher-stub apps (Outlook MSIX olk.exe, WhatsApp Store, PuTTY, AnyDesk, Wine .exe on Linux),
       // the launcher PID may exit while the real window is still alive; let EmbedHost emit CLOSED|<id> when the real window closes.
-      if (!isLinuxWineExe && adoptHint !== 'outlook' && adoptHint !== 'whatsapp' && adoptHint !== 'putty') {
+      if (!isLinuxWineExe && adoptHint !== 'outlook' && adoptHint !== 'whatsapp' && adoptHint !== 'putty' && adoptHint !== 'anydesk') {
         child.on('exit', () => {
           if (this.sessions.has(id)) {
             this.sessions.delete(id);

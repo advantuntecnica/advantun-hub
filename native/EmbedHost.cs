@@ -38,6 +38,7 @@ namespace AdvantunEmbedHost
         public bool IsPuttyTerminal = false;
         public bool IsOutlookSession = false;
         public bool IsWhatsAppSession = false;
+        public bool IsAnyDeskSession = false;
         public int FixedDialogW = 0;
         public int FixedDialogH = 0;
         public DateTime? WindowGoneSince = null;
@@ -503,6 +504,45 @@ namespace AdvantunEmbedHost
             return best;
         }
 
+        static IntPtr FindAnyDeskWindowFallback(IntPtr excludeHwnd)
+        {
+            IntPtr best = IntPtr.Zero;
+            int bestScore = int.MinValue;
+            EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
+            {
+                if (hwnd == excludeHwnd) return true;
+                if (!IsWindowVisible(hwnd)) return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hwnd, out pid);
+                string procName = "";
+                try { procName = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { }
+                if (procName.IndexOf("anydesk", StringComparison.OrdinalIgnoreCase) < 0) return true;
+
+                string title = GetTitle(hwnd);
+                string cls = GetClass(hwnd);
+                if (!string.IsNullOrEmpty(title) && title.IndexOf("Advantun", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+
+                RECT r;
+                if (!GetWindowRect(hwnd, out r)) return true;
+                int w = r.Right - r.Left;
+                int h = r.Bottom - r.Top;
+                if (w < 360 || h < 260) return true;
+
+                bool hasAdTitle = !string.IsNullOrEmpty(title) && title.IndexOf("AnyDesk", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool hasAdClass = cls.StartsWith("ad_win", StringComparison.OrdinalIgnoreCase) || cls.StartsWith("basic_window", StringComparison.OrdinalIgnoreCase);
+
+                int score = (w * h) + (hasAdTitle ? 5000000 : 0) + (hasAdClass ? 2000000 : 0);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = hwnd;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return best;
+        }
+
         static void StripWindowChrome(IntPtr childHwnd, IntPtr parentHwnd, bool isFixedDialog, bool isPuttyTerminal)
         {
             long style = GetWindowLongPtr(childHwnd, GWL_STYLE).ToInt64();
@@ -807,8 +847,8 @@ namespace AdvantunEmbedHost
 
                 if (movedOrResized)
                 {
-                    // Windows 11 New Outlook (Olk Host) & MSIX WinUI apps may re-apply WS_CAPTION after WebView2 boots
-                    if (s.IsOutlookSession || s.IsWhatsAppSession)
+                    // Windows 11 New Outlook (Olk Host), MSIX WinUI apps & AnyDesk may re-apply WS_CAPTION after boot
+                    if (s.IsOutlookSession || s.IsWhatsAppSession || s.IsAnyDeskSession)
                     {
                         long curSt = GetWindowLongPtr(s.ChildHwnd, GWL_STYLE).ToInt64();
                         if ((curSt & WS_CAPTION) != 0 || GetWindowLongPtr(s.ChildHwnd, GWLP_HWNDPARENT) != s.ParentHwnd)
@@ -841,9 +881,9 @@ namespace AdvantunEmbedHost
                         s.LastActualH = afterRect.Bottom - afterRect.Top;
                     }
 
-                    // For PuTTY terminal, Win11 New Outlook (Olk Host) and WhatsApp MSIX: only apply SetWindowRgn
-                    // if the window actually exceeds the pane bounds (prevents DWM/WebView2 GPU composition issues).
-                    if (s.IsPuttyTerminal || s.IsOutlookSession || s.IsWhatsAppSession)
+                    // For PuTTY terminal, Win11 New Outlook (Olk Host), WhatsApp MSIX and AnyDesk: only apply SetWindowRgn
+                    // if the window actually exceeds the pane bounds (prevents DWM/WebView2/DeskRT GPU composition issues).
+                    if (s.IsPuttyTerminal || s.IsOutlookSession || s.IsWhatsAppSession || s.IsAnyDeskSession)
                     {
                         if (haveAfter && (s.LastActualW > physW + 4 || s.LastActualH > physH + 4))
                         {
@@ -1102,6 +1142,10 @@ namespace AdvantunEmbedHost
                         {
                             nextHwnd = FindWhatsAppWindowFallback(IntPtr.Zero);
                         }
+                        else if (nextHwnd == IntPtr.Zero && s.IsAnyDeskSession)
+                        {
+                            nextHwnd = FindAnyDeskWindowFallback(IntPtr.Zero);
+                        }
                         if (nextHwnd != IntPtr.Zero)
                         {
                             AttachWindow(s, nextHwnd);
@@ -1184,11 +1228,13 @@ namespace AdvantunEmbedHost
                 IntPtr found = IntPtr.Zero;
                 bool isOutlook = adoptHint == "outlook" || adoptHint == "olk";
                 bool isWhatsApp = adoptHint == "whatsapp";
+                bool isAnyDesk = adoptHint == "anydesk";
                 bool isPutty = adoptHint == "putty";
                 bool isBrowser = adoptHint == "browser";
                 session.IsOutlookSession = isOutlook;
                 session.IsWhatsAppSession = isWhatsApp;
-                int maxLoops = isPutty ? 12000 : ((isOutlook || isWhatsApp) ? 500 : 280);
+                session.IsAnyDeskSession = isAnyDesk;
+                int maxLoops = isPutty ? 12000 : ((isOutlook || isWhatsApp || isAnyDesk) ? 500 : 280);
                 for (int i = 0; i < maxLoops; i++)
                 {
                     if (session.Detached) return;
@@ -1212,11 +1258,19 @@ namespace AdvantunEmbedHost
                         }
                         catch { }
                     }
+                    else if (isAnyDesk)
+                    {
+                        try
+                        {
+                            foreach (var p in Process.GetProcessesByName("AnyDesk")) session.TrackedPids.Add(p.Id);
+                        }
+                        catch { }
+                    }
                     if (!AnyPidAlive(session.TrackedPids))
                     {
-                        if ((isOutlook || isWhatsApp || isBrowser) && i < 250)
+                        if ((isOutlook || isWhatsApp || isAnyDesk || isBrowser) && i < 250)
                         {
-                            // WindowsApps olk.exe, WhatsApp Store MSIX or browser launcher stub exits while the real process starts/hands off
+                            // WindowsApps olk.exe, WhatsApp Store MSIX, AnyDesk launcher stub or browser stub exits while the real process starts/hands off
                             Thread.Sleep(75);
                             if (isOutlook)
                             {
@@ -1226,6 +1280,11 @@ namespace AdvantunEmbedHost
                             else if (isWhatsApp)
                             {
                                 found = FindWhatsAppWindowFallback(IntPtr.Zero);
+                                if (found != IntPtr.Zero) break;
+                            }
+                            else if (isAnyDesk)
+                            {
+                                found = FindAnyDeskWindowFallback(IntPtr.Zero);
                                 if (found != IntPtr.Zero) break;
                             }
                             continue;
@@ -1256,6 +1315,10 @@ namespace AdvantunEmbedHost
                     else if (found == IntPtr.Zero && isWhatsApp && i >= 6)
                     {
                         found = FindWhatsAppWindowFallback(IntPtr.Zero);
+                    }
+                    else if (found == IntPtr.Zero && isAnyDesk && i >= 6)
+                    {
+                        found = FindAnyDeskWindowFallback(IntPtr.Zero);
                     }
                     if (found != IntPtr.Zero) break;
                     Thread.Sleep(50);

@@ -313,6 +313,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const winbox4 = tools.find((t) => t.kind === 'winbox4');
   const winbox3 = tools.find((t) => t.kind === 'winbox3');
   const putty = tools.find((t) => t.kind === 'putty');
+  const anydesk = tools.find((t) => t.kind === 'anydesk');
   const platformTools = useMemo(() => tools.filter((t) => Boolean(t.showInPlatforms)), [tools]);
   const launchpadTools = useMemo(() => tools.filter((t) => !t.showInPlatforms), [tools]);
   const googleSessions = embeddedSessions.filter((s) => s.toolId === GOOGLE_WORKSPACE_TOOL_ID);
@@ -571,14 +572,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               </button>
             </form>
 
-            <div className="grid grid-cols-4 gap-1">
+            <div className="flex items-center gap-1">
               {winbox4 && (
                 <button
                   type="button"
                   disabled={!quickIp.trim()}
                   onClick={() => onLaunchTool(winbox4.id, quickIp.trim())}
                   title={L(`Abrir en ${winbox4.name}`, `Open in ${winbox4.name}`)}
-                  className="exp-btn-surface h-[21px] text-[10px] font-semibold"
+                  className="exp-btn-surface flex-1 h-[21px] text-[10px] font-semibold"
                 >
                   WB4
                 </button>
@@ -589,7 +590,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   disabled={!quickIp.trim()}
                   onClick={() => onLaunchTool(winbox3.id, quickIp.trim())}
                   title={L(`Abrir en ${winbox3.name}`, `Open in ${winbox3.name}`)}
-                  className="exp-btn-surface h-[21px] text-[10px] font-semibold"
+                  className="exp-btn-surface flex-1 h-[21px] text-[10px] font-semibold"
                 >
                   WB3
                 </button>
@@ -600,9 +601,20 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   disabled={!quickIp.trim()}
                   onClick={() => onLaunchTool(putty.id, quickIp.trim(), 'ssh')}
                   title={L(`Conectar SSH en ${putty.name}`, `Connect SSH in ${putty.name}`)}
-                  className="exp-btn-surface h-[21px] text-[10px] font-semibold"
+                  className="exp-btn-surface flex-1 h-[21px] text-[10px] font-semibold"
                 >
                   SSH
+                </button>
+              )}
+              {anydesk && (
+                <button
+                  type="button"
+                  disabled={!quickIp.trim()}
+                  onClick={() => onLaunchTool(anydesk.id, quickIp.trim())}
+                  title={L(`Conectar por ${anydesk.name} (ID/Alias)`, `Connect via ${anydesk.name} (ID/Alias)`)}
+                  className="exp-btn-surface flex-1 h-[21px] text-[10px] font-semibold"
+                >
+                  AD
                 </button>
               )}
               <button
@@ -610,7 +622,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 disabled={!quickIp.trim()}
                 onClick={() => onOpenQuickWeb(quickIp.trim(), 'http')}
                 title={L('Abrir dirección IP en pestaña Web', 'Open IP address in Web tab')}
-                className="exp-btn-surface h-[21px] text-[10px] font-semibold"
+                className="exp-btn-surface flex-1 h-[21px] text-[10px] font-semibold"
               >
                 Web
               </button>
@@ -3323,14 +3335,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               />
             </form>
 
-            <div className="grid grid-cols-4 gap-1">
+            <div className="flex items-center gap-1">
               {winbox4 && (
                 <button
                   type="button"
                   disabled={!quickIp.trim()}
                   onClick={() => onLaunchTool(winbox4.id, quickIp.trim())}
                   title={L(`Abrir en ${winbox4.name}`, `Open in ${winbox4.name}`)}
-                  className="win-btn h-[22px] text-[10.5px] font-bold"
+                  className="win-btn flex-1 h-[22px] text-[10.5px] font-bold"
                 >
                   WB4
                 </button>
@@ -3341,7 +3353,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   disabled={!quickIp.trim()}
                   onClick={() => onLaunchTool(winbox3.id, quickIp.trim())}
                   title={L(`Abrir en ${winbox3.name}`, `Open in ${winbox3.name}`)}
-                  className="win-btn h-[22px] text-[10.5px] font-bold"
+                  className="win-btn flex-1 h-[22px] text-[10.5px] font-bold"
                 >
                   WB3
                 </button>
@@ -3352,9 +3364,20 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   disabled={!quickIp.trim()}
                   onClick={() => onLaunchTool(putty.id, quickIp.trim(), 'ssh')}
                   title={L(`Conectar SSH en ${putty.name}`, `Connect SSH in ${putty.name}`)}
-                  className="win-btn h-[22px] text-[10.5px] font-bold"
+                  className="win-btn flex-1 h-[22px] text-[10.5px] font-bold"
                 >
                   SSH
+                </button>
+              )}
+              {anydesk && (
+                <button
+                  type="button"
+                  disabled={!quickIp.trim()}
+                  onClick={() => onLaunchTool(anydesk.id, quickIp.trim())}
+                  title={L(`Conectar por ${anydesk.name} (ID/Alias)`, `Connect via ${anydesk.name} (ID/Alias)`)}
+                  className="win-btn flex-1 h-[22px] text-[10.5px] font-bold"
+                >
+                  AD
                 </button>
               )}
               <button
@@ -3362,7 +3385,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 disabled={!quickIp.trim()}
                 onClick={() => onOpenQuickWeb(quickIp.trim(), 'http')}
                 title={L('Abrir dirección IP en pestaña Web', 'Open IP address in Web tab')}
-                className="win-btn h-[22px] text-[10.5px] font-bold"
+                className="win-btn flex-1 h-[22px] text-[10.5px] font-bold"
               >
                 Web
               </button>

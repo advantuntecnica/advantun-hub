@@ -13,6 +13,7 @@ import {
   Lock,
   Mail,
   MessageCircle,
+  Monitor,
   Network,
   Radio,
   Router,
@@ -44,6 +45,7 @@ export const ICON_OPTIONS = [
   { id: 'cpu', label: 'Sistema', en: 'System' },
   { id: 'lock', label: 'Acceso', en: 'Access' },
   { id: 'wrench', label: 'Herramienta', en: 'Tool' },
+  { id: 'monitor', label: 'Escritorio remoto', en: 'Remote desktop' },
   { id: 'mail', label: 'Correo / Gmail', en: 'Mail / Gmail' },
   { id: 'sheet', label: 'Planillas', en: 'Sheets' },
   { id: 'folder', label: 'Drive / Archivos', en: 'Drive / Files' },
@@ -109,6 +111,8 @@ export const IconGlyph: React.FC<IconGlyphProps> = ({ name, size = 15, className
       return <Lock {...props} />;
     case 'wrench':
       return <Wrench {...props} />;
+    case 'monitor':
+      return <Monitor {...props} />;
     case 'mail':
       return <Mail {...props} />;
     case 'sheet':

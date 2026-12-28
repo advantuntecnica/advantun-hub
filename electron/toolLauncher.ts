@@ -242,6 +242,9 @@ export function buildToolArgs(tool: LocalToolItem, req: LaunchToolRequest): stri
       }
     } else if (tool.kind === 'winbox4' || tool.kind === 'winbox3') {
       args.push(target);
+    } else if (tool.kind === 'anydesk') {
+      const normalized = /^[\d\s]+$/.test(target) ? target.replace(/\s+/g, '') : target;
+      args.push(normalized);
     } else {
       args.push(target);
     }

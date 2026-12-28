@@ -135,9 +135,29 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         });
       }
 
-      const connectTools = tools.filter((t) => t.kind === 'winbox4' || t.kind === 'winbox3' || t.kind === 'putty');
+      const isAnyDeskId = /^\d[\d\s]{7,13}$/.test(q) || /@ad$/i.test(q);
+      const connectTools = tools.filter(
+        (t) => t.kind === 'winbox4' || t.kind === 'winbox3' || t.kind === 'putty' || t.kind === 'anydesk',
+      );
       for (const tool of connectTools) {
-        if (tool.kind === 'putty') {
+        if (tool.kind === 'anydesk') {
+          const adTarget = /^\d[\d\s]+$/.test(q) ? q.replace(/\s+/g, '') : q;
+          list.push({
+            id: `connect-${tool.id}`,
+            group: gQuick,
+            title: L(`Conectar ${adTarget} por ${tool.name}`, `Connect ${adTarget} via ${tool.name}`),
+            subtitle: isAnyDeskId
+              ? L('Abrir sesión de escritorio remoto en AnyDesk', 'Open remote desktop session in AnyDesk')
+              : tool.subtitle || tool.path,
+            badge: 'AnyDesk',
+            color: tool.color,
+            icon: tool.icon,
+            run: () => {
+              onLaunchTool(tool.id, adTarget);
+              onClose();
+            },
+          });
+        } else if (tool.kind === 'putty') {
           list.push({
             id: `connect-${tool.id}-ssh`,
             group: gQuick,

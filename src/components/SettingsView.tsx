@@ -1560,7 +1560,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     required
                     value={toolName}
                     onChange={(e) => setToolName(e.target.value)}
-                    placeholder={L('Ej. WinBox v4 / PuTTY / The Dude', 'e.g. WinBox v4 / PuTTY / The Dude')}
+                    placeholder={L('Ej. WinBox v4 / PuTTY / The Dude / AnyDesk', 'e.g. WinBox v4 / PuTTY / The Dude / AnyDesk')}
                     className="w-full h-9 px-3 rounded-lg border text-xs outline-none focus:border-[var(--accent)]"
                     style={{
                       backgroundColor: 'var(--bg-surface-2)',
@@ -1637,6 +1637,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <option value="winbox3">{L('WinBox Legacy v3 (pasa IP como argumento)', 'WinBox Legacy v3 (passes IP as argument)')}</option>
                     <option value="putty">{L('PuTTY (pasa -ssh/-telnet y -P puerto)', 'PuTTY (passes -ssh/-telnet and -P port)')}</option>
                     <option value="thedude">{L('The Dude (instancia única · dude.exe)', 'The Dude (single instance · dude.exe)')}</option>
+                    <option value="anydesk">{L('AnyDesk (escritorio remoto · pasa ID/alias)', 'AnyDesk (remote desktop · passes ID/alias)')}</option>
                     <option value="custom">{L('Aplicación personalizada (.exe)', 'Custom application (.exe)')}</option>
                   </select>
                 </div>

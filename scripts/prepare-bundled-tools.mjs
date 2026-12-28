@@ -7,6 +7,7 @@
  *   - WinBox 3 Legacy (v3.41 winbox64.exe — native on Windows, via Wine on Linux)
  *   - PuTTY (v0.85 putty.exe — native on Windows; Linux .deb also depends on native putty,
  *     with putty.exe bundled as a Wine fallback for AppImage/other distros)
+ *   - AnyDesk (native AnyDesk.exe on Windows, native Linux binary v8.1.0 on Linux)
  *
  * Usage:
  *   node scripts/prepare-bundled-tools.mjs [--platform win32|linux|all] [--force]
@@ -56,6 +57,19 @@ const TOOL_SPECS = {
     fileName: 'putty-w64-0.85.exe',
     url: 'https://the.earth.li/~sgtatham/putty/0.85/w64/putty.exe',
     sha256: 'd01fdb5aae8f112526040a39b0bfb9e27d813003178645e65f8d1cfdb2a26c87',
+  },
+  anydeskWin: {
+    version: 'latest',
+    fileName: 'AnyDesk.exe',
+    url: 'https://download.anydesk.com/AnyDesk.exe',
+    minBytes: 3_000_000,
+    magicHeader: 'MZ',
+  },
+  anydeskLinux: {
+    version: '8.1.0',
+    fileName: 'anydesk-8.1.0-amd64.tar.gz',
+    url: 'https://download.anydesk.com/linux/anydesk-8.1.0-amd64.tar.gz',
+    sha256: 'cd2e4fd9ec931d963b7015bc990d90e8cd255dcc7d559653b691b705beaeec84',
   },
 };
 
@@ -142,29 +156,52 @@ function downloadFile(url, destPath, redirects = 0) {
   });
 }
 
+async function verifyFileSpec(filePath, spec) {
+  if (spec.sha256) {
+    const hash = await sha256File(filePath);
+    if (hash !== spec.sha256) {
+      return { ok: false, reason: `SHA-256 mismatch (expected ${spec.sha256}, got ${hash})`, hash };
+    }
+    return { ok: true, hash };
+  }
+  const st = fs.statSync(filePath);
+  if (spec.minBytes && st.size < spec.minBytes) {
+    return { ok: false, reason: `file too small (${st.size} < ${spec.minBytes} bytes)` };
+  }
+  if (spec.magicHeader) {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(spec.magicHeader.length);
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    if (buf.toString('ascii') !== spec.magicHeader) {
+      return { ok: false, reason: `invalid header (expected ${spec.magicHeader}, got ${buf.toString('hex')})` };
+    }
+  }
+  const hash = await sha256File(filePath);
+  return { ok: true, hash };
+}
+
 async function ensureCached(spec, force) {
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   const target = path.join(CACHE_DIR, spec.fileName);
 
   if (!force && fs.existsSync(target)) {
-    const existingHash = await sha256File(target);
-    if (existingHash === spec.sha256) {
-      console.log(`  [cache] ${spec.fileName} (v${spec.version}) verified`);
+    const check = await verifyFileSpec(target, spec);
+    if (check.ok) {
+      console.log(`  [cache] ${spec.fileName} (v${spec.version}) verified (${check.hash.slice(0, 12)}...)`);
       return target;
     }
-    console.warn(`  [cache] ${spec.fileName} checksum mismatch, re-downloading...`);
+    console.warn(`  [cache] ${spec.fileName} invalid (${check.reason}), re-downloading...`);
   }
 
   console.log(`  [fetch] ${spec.url}`);
   await downloadFile(spec.url, target);
-  const actualHash = await sha256File(target);
-  if (actualHash !== spec.sha256) {
+  const check = await verifyFileSpec(target, spec);
+  if (!check.ok) {
     try { fs.unlinkSync(target); } catch {}
-    throw new Error(
-      `SHA-256 mismatch for ${spec.fileName}: expected ${spec.sha256}, got ${actualHash}`,
-    );
+    throw new Error(`Verification failed for ${spec.fileName}: ${check.reason}`);
   }
-  console.log(`  [ok]    ${spec.fileName} verified (${actualHash.slice(0, 12)}...)`);
+  console.log(`  [ok]    ${spec.fileName} verified (${check.hash.slice(0, 12)}...)`);
   return target;
 }
 
@@ -197,6 +234,15 @@ function extractArchive(archivePath, destDir) {
   fs.rmSync(destDir, { recursive: true, force: true });
   fs.mkdirSync(destDir, { recursive: true });
 
+  const lower = archivePath.toLowerCase();
+  if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
+    execFileSync('tar', ['-xzf', archivePath, '-C', destDir], {
+      stdio: 'pipe',
+      timeout: 120_000,
+    });
+    return;
+  }
+
   const sevenZip = find7zBinary();
   if (sevenZip) {
     execFileSync(sevenZip, ['x', '-y', `-o${destDir}`, archivePath], {
@@ -206,7 +252,7 @@ function extractArchive(archivePath, destDir) {
     return;
   }
 
-  if (archivePath.toLowerCase().endsWith('.zip')) {
+  if (lower.endsWith('.zip')) {
     if (process.platform === 'win32') {
       execFileSync(
         'powershell.exe',
@@ -253,11 +299,12 @@ async function prepareWindows(force) {
   const outDir = path.join(OUT_BASE, 'win32');
   fs.mkdirSync(outDir, { recursive: true });
 
-  const [dudeInstaller, wb4Zip, wb3Exe, puttyExe] = await Promise.all([
+  const [dudeInstaller, wb4Zip, wb3Exe, puttyExe, anydeskExe] = await Promise.all([
     ensureCached(TOOL_SPECS.thedude, force),
     ensureCached(TOOL_SPECS.winbox4Win, force),
     ensureCached(TOOL_SPECS.winbox3, force),
     ensureCached(TOOL_SPECS.puttyWin, force),
+    ensureCached(TOOL_SPECS.anydeskWin, force),
   ]);
 
   // 1. The Dude 7.14.3
@@ -288,6 +335,11 @@ async function prepareWindows(force) {
   fs.mkdirSync(puttyDir, { recursive: true });
   fs.copyFileSync(puttyExe, path.join(puttyDir, 'putty.exe'));
 
+  // 5. AnyDesk (native Windows executable)
+  const anydeskDir = path.join(outDir, 'anydesk');
+  fs.mkdirSync(anydeskDir, { recursive: true });
+  fs.copyFileSync(anydeskExe, path.join(anydeskDir, 'AnyDesk.exe'));
+
   const manifest = {
     platform: 'win32',
     generatedAt: new Date().toISOString(),
@@ -296,6 +348,7 @@ async function prepareWindows(force) {
       winbox4: { version: TOOL_SPECS.winbox4Win.version, relativePath: 'winbox4/WinBox.exe', runtime: 'native' },
       winbox3: { version: TOOL_SPECS.winbox3.version, relativePath: 'winbox3/winbox64.exe', runtime: 'native' },
       putty: { version: TOOL_SPECS.puttyWin.version, relativePath: 'putty/putty.exe', runtime: 'native' },
+      anydesk: { version: TOOL_SPECS.anydeskWin.version, relativePath: 'anydesk/AnyDesk.exe', runtime: 'native' },
     },
   };
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
@@ -307,11 +360,12 @@ async function prepareLinux(force) {
   const outDir = path.join(OUT_BASE, 'linux');
   fs.mkdirSync(outDir, { recursive: true });
 
-  const [dudeInstaller, wb4Zip, wb3Exe, puttyExe] = await Promise.all([
+  const [dudeInstaller, wb4Zip, wb3Exe, puttyExe, anydeskTar] = await Promise.all([
     ensureCached(TOOL_SPECS.thedude, force),
     ensureCached(TOOL_SPECS.winbox4Linux, force),
     ensureCached(TOOL_SPECS.winbox3, force),
     ensureCached(TOOL_SPECS.puttyWin, force),
+    ensureCached(TOOL_SPECS.anydeskLinux, force),
   ]);
 
   // 1. The Dude 7.14.3 (Windows client executed via Wine on Linux)
@@ -348,6 +402,39 @@ async function prepareLinux(force) {
   fs.mkdirSync(puttyDir, { recursive: true });
   fs.copyFileSync(puttyExe, path.join(puttyDir, 'putty.exe'));
 
+  // 5. AnyDesk (Native Linux x64 ELF binary)
+  const anydeskDir = path.join(outDir, 'anydesk');
+  const anydeskBin = path.join(anydeskDir, 'anydesk');
+  if (force || !fs.existsSync(anydeskBin)) {
+    console.log('  [extract] AnyDesk 8.1.0 (Linux native) -> bundled-tools/linux/anydesk/');
+    const tmpExtract = path.join(CACHE_DIR, `_extract-anydesk-linux-${process.pid}`);
+    try {
+      extractArchive(anydeskTar, tmpExtract);
+      let extractedBin = path.join(tmpExtract, `anydesk-${TOOL_SPECS.anydeskLinux.version}`, 'anydesk');
+      if (!fs.existsSync(extractedBin)) {
+        for (const entry of fs.readdirSync(tmpExtract)) {
+          const cand = path.join(tmpExtract, entry, 'anydesk');
+          if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+            extractedBin = cand;
+            break;
+          }
+        }
+      }
+      if (!fs.existsSync(extractedBin)) {
+        throw new Error(`anydesk binary not found in ${tmpExtract}`);
+      }
+      fs.mkdirSync(anydeskDir, { recursive: true });
+      fs.copyFileSync(extractedBin, anydeskBin);
+    } finally {
+      fs.rmSync(tmpExtract, { recursive: true, force: true });
+    }
+  }
+  try {
+    fs.chmodSync(anydeskBin, 0o755);
+  } catch {
+    // ignore on filesystems that don't support POSIX modes
+  }
+
   const manifest = {
     platform: 'linux',
     generatedAt: new Date().toISOString(),
@@ -360,6 +447,7 @@ async function prepareLinux(force) {
         relativePath: 'putty/putty.exe',
         runtime: 'native-preferred-or-wine',
       },
+      anydesk: { version: TOOL_SPECS.anydeskLinux.version, relativePath: 'anydesk/anydesk', runtime: 'native' },
     },
   };
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf-8');

@@ -1504,6 +1504,38 @@ function handleLaunchTool(req: LaunchToolRequest, targetWindowId = 'main'): Laun
 
   const shouldEmbed = !req.external && tool.embedInApp !== false && Boolean(embedManager?.isSupported());
 
+  // Si AnyDesk ya está integrado y se pasa un ID/alias destino, enviarlo al proceso existente sin duplicar pestaña.
+  if (tool.kind === 'anydesk' && shouldEmbed && req.target?.trim() && embedManager) {
+    const existingAnyDesk = embedManager
+      .getSessions()
+      .find((s) => s.toolId === tool.id && s.status !== 'failed');
+    if (existingAnyDesk) {
+      const fwdRes = launchLocalTool(tool, req, lang);
+      if (fwdRes.ok) {
+        const updated = configStore.recordRecentTarget(req.target.trim(), tool.id, req.protocol);
+        sendConfigUpdate(updated);
+      }
+      const hostSec = findSecondaryHostingItem(existingAnyDesk.id);
+      if (hostSec && !hostSec.win.isDestroyed()) {
+        moveItemToWindow(existingAnyDesk.id, hostSec.id);
+      } else {
+        activateItem(existingAnyDesk.id);
+      }
+      setTimeout(() => embedManager?.focusSession(existingAnyDesk.id), 60);
+      sendToast({
+        id: `anydesk-fwd-${Date.now()}`,
+        type: fwdRes.ok ? 'info' : 'error',
+        title: fwdRes.ok
+          ? tr(lang, `Conectando AnyDesk a ${req.target.trim()}`, `Connecting AnyDesk to ${req.target.trim()}`)
+          : tr(lang, `No se pudo enviar ID a ${tool.name}`, `Could not send ID to ${tool.name}`),
+        message: fwdRes.ok
+          ? tr(lang, 'Se envió la conexión a la sesión activa de AnyDesk.', 'Sent connection to the active AnyDesk session.')
+          : fwdRes.error,
+      });
+      return { ok: fwdRes.ok, sessionId: existingAnyDesk.id, embedded: true, error: fwdRes.error };
+    }
+  }
+
   // Evitar instancias duplicadas al hacer clic de nuevo en una herramienta .exe ya abierta (sin IP destino específica)
   if (shouldEmbed && !req.target?.trim() && embedManager) {
     const existingForTool = embedManager
@@ -2115,7 +2147,7 @@ function registerIpcHandlers(): void {
         const url = String(payload?.url || '').trim();
         const username = String(payload?.username || '').trim();
         const password = String(payload?.password || '');
-        if (!url || (!username && !password)) return;
+        if (!url || !password) return;
         let hostname = '';
         try {
           hostname = new URL(url).hostname.toLowerCase();

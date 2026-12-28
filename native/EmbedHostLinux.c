@@ -422,6 +422,10 @@ static bool matches_hint(const Session *s, Window w, pid_t wpid, const char *wcl
         return contains_icase(wclass, "winbox") || contains_icase(wtitle, "winbox") ||
                contains_icase(cmdline, "winbox");
     }
+    if (strcmp(s->hint, "anydesk") == 0) {
+        return contains_icase(wclass, "anydesk") || contains_icase(wtitle, "anydesk") ||
+               contains_icase(cmdline, "anydesk");
+    }
     if (strncmp(s->hint, "exe:", 4) == 0) {
         const char *base = s->hint + 4;
         return contains_icase(wclass, base) || contains_icase(wtitle, base) ||
@@ -868,9 +872,10 @@ static void handle_command(char *line) {
         s->adopted = false;
         s->child_win = None;
         s->created_ms = now_ms();
-        // Wine apps (The Dude / WinBox 3) and cold Chromium startup can take up to 22s
+        // Wine apps (The Dude / WinBox 3), AnyDesk and cold Chromium startup can take up to 22s
         s->timeout_ms = (strcmp(s->hint, "thedude") == 0 || strcmp(s->hint, "winbox3") == 0 ||
-                         strcmp(s->hint, "browser") == 0 || strncmp(s->hint, "exe:", 4) == 0)
+                         strcmp(s->hint, "anydesk") == 0 || strcmp(s->hint, "browser") == 0 ||
+                         strncmp(s->hint, "exe:", 4) == 0)
                             ? 25000ULL
                             : 15000ULL;
         s->snapshot_count = collect_candidate_windows(s->snapshot, MAX_SNAPSHOT);

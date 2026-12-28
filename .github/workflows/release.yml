@@ -31,7 +31,7 @@ jobs:
       - name: Build native Linux X11 window embedding host (EmbedHostLinux)
         run: npm run build:linux-host
 
-      - name: Prepare bundled tools for Linux (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY)
+      - name: Prepare bundled tools for Linux (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY, AnyDesk)
         run: node scripts/prepare-bundled-tools.mjs --platform linux
 
       - name: Build renderer & Electron
@@ -67,7 +67,18 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Prepare bundled tools for Windows (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY)
+      - name: Build native Windows embedding host (EmbedHost.exe)
+        shell: pwsh
+        run: |
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $wpf = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\WPF"
+          & $csc /nologo /optimize+ /platform:x64 /target:exe /out:assets\EmbedHost.exe `
+            /r:System.dll /r:System.Core.dll `
+            /r:"$wpf\WindowsBase.dll" /r:"$wpf\UIAutomationClient.dll" /r:"$wpf\UIAutomationTypes.dll" `
+            native\EmbedHost.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prepare bundled tools for Windows (The Dude 7.14.3, WinBox 4, WinBox 3, PuTTY, AnyDesk)
         run: node scripts/prepare-bundled-tools.mjs --platform win32
 
       - name: Build renderer & Electron

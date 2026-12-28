@@ -9,7 +9,7 @@ import { inferPlatformCategory } from '../shared/platforms';
 import { DEFAULT_CUSTOM_THEME, type AppConfig, type AppTheme, type LocalToolItem, type WebAppItem } from '../shared/types';
 
 const CONFIG_FILENAME = 'advantun-hub-config.json';
-const CURRENT_UI_STYLE_VERSION = 9; // v9: Enable native X11/XWayland window embedding on Linux
+const CURRENT_UI_STYLE_VERSION = 10; // v10: Add bundled native AnyDesk (.exe on Windows, native binary on Linux)
 const VALID_THEMES = new Set<AppTheme>(['win95', 'win95-dark', 'dark', 'light', 'custom']);
 
 export function normalizeUiZoom(raw: unknown): number {
@@ -160,13 +160,33 @@ export function findExecutableInDirectory(dirPath: string, kind?: LocalToolItem[
       searchShallow(dirPath, (f) => f === 'winbox64.exe' || f === 'winbox.exe', 2)
     );
   }
+  if (kind === 'anydesk') {
+    if (!isWin) {
+      const directLinux = firstExistingPath([
+        path.join(dirPath, 'anydesk'),
+        path.join(dirPath, 'bin', 'anydesk'),
+        path.join(dirPath, 'AnyDesk.exe'),
+        path.join(dirPath, 'anydesk.exe'),
+      ]);
+      if (directLinux) return directLinux;
+      return searchShallow(
+        dirPath,
+        (f, full) => (f === 'anydesk' && isExecutableFile(full)) || f === 'anydesk.exe' || (f.startsWith('anydesk') && f.endsWith('.exe')),
+        2,
+      );
+    }
+    return (
+      firstExistingPath([path.join(dirPath, 'AnyDesk.exe'), path.join(dirPath, 'anydesk.exe')]) ||
+      searchShallow(dirPath, (f) => f === 'anydesk.exe' || (f.startsWith('anydesk') && f.endsWith('.exe')), 2)
+    );
+  }
   if (!isWin) {
     return searchShallow(dirPath, (f, full) => f.endsWith('.exe') || f.endsWith('.appimage') || isExecutableFile(full), 2);
   }
   return searchShallow(dirPath, (f) => f.endsWith('.exe'), 2);
 }
 
-export function detectSystemTools(): { putty: string; winbox4: string; winbox3: string; thedude: string } {
+export function detectSystemTools(): { putty: string; winbox4: string; winbox3: string; thedude: string; anydesk: string } {
   const home = os.homedir();
   const desktop = path.join(home, 'Desktop');
   const downloads = path.join(home, 'Downloads');
@@ -179,6 +199,7 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
     const bundledWinbox3 = findBundledToolPath([path.join('winbox3', 'winbox64.exe'), path.join('winbox3', 'winbox.exe')]);
     const bundledPutty = findBundledToolPath([path.join('putty', 'putty'), path.join('putty', 'putty.exe')]);
     const bundledDude = findBundledToolPath([path.join('thedude', 'dude.exe')]);
+    const bundledAnydesk = findBundledToolPath([path.join('anydesk', 'anydesk'), path.join('anydesk', 'AnyDesk.exe')]);
 
     // On Linux prefer native system PuTTY (installed via .deb dependency), falling back to bundled putty.exe via Wine
     const putty =
@@ -229,17 +250,32 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
       searchShallow(desktop, (f) => f === 'dude.exe', 3) ||
       searchShallow(downloads, (f) => f === 'dude.exe', 2);
 
-    return { putty, winbox4, winbox3, thedude };
+    const anydesk =
+      firstExistingPath([
+        '/usr/bin/anydesk',
+        '/usr/local/bin/anydesk',
+        bundledAnydesk,
+        path.join(wineDriveC, 'Program Files (x86)', 'AnyDesk', 'AnyDesk.exe'),
+        path.join(wineDriveC, 'Program Files', 'AnyDesk', 'AnyDesk.exe'),
+        path.join(desktop, 'AnyDesk.exe'),
+        path.join(downloads, 'AnyDesk.exe'),
+      ]) ||
+      searchShallow(desktop, (f, full) => (f === 'anydesk' && isExecutableFile(full)) || f === 'anydesk.exe', 2) ||
+      searchShallow(downloads, (f, full) => (f === 'anydesk' && isExecutableFile(full)) || f === 'anydesk.exe', 2);
+
+    return { putty, winbox4, winbox3, thedude, anydesk };
   }
 
   const programFiles = process.env['ProgramFiles'] || 'C:\\Program Files';
   const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-  const localPrograms = path.join(process.env['LOCALAPPDATA'] || path.join(home, 'AppData', 'Local'), 'Programs');
+  const localAppData = process.env['LOCALAPPDATA'] || path.join(home, 'AppData', 'Local');
+  const localPrograms = path.join(localAppData, 'Programs');
 
   const bundledWinbox4 = findBundledToolPath([path.join('winbox4', 'WinBox.exe')]);
   const bundledWinbox3 = findBundledToolPath([path.join('winbox3', 'winbox64.exe'), path.join('winbox3', 'winbox.exe')]);
   const bundledPutty = findBundledToolPath([path.join('putty', 'putty.exe')]);
   const bundledDude = findBundledToolPath([path.join('thedude', 'dude.exe')]);
+  const bundledAnydesk = findBundledToolPath([path.join('anydesk', 'AnyDesk.exe')]);
 
   const putty =
     firstExistingPath([
@@ -295,7 +331,20 @@ export function detectSystemTools(): { putty: string; winbox4: string; winbox3: 
     searchShallow(desktop, (f) => f === 'dude.exe', 3) ||
     searchShallow(downloads, (f) => f === 'dude.exe', 2);
 
-  return { putty, winbox4, winbox3, thedude };
+  const anydesk =
+    firstExistingPath([
+      bundledAnydesk,
+      path.join(programFilesX86, 'AnyDesk', 'AnyDesk.exe'),
+      path.join(programFiles, 'AnyDesk', 'AnyDesk.exe'),
+      path.join(localAppData, 'AnyDesk', 'AnyDesk.exe'),
+      path.join(desktop, 'Herramientas ADV', 'AnyDesk.exe'),
+      path.join(desktop, 'AnyDesk.exe'),
+      path.join(downloads, 'AnyDesk.exe'),
+    ]) ||
+    searchShallow(desktop, (f) => f === 'anydesk.exe' || (f.startsWith('anydesk') && f.endsWith('.exe')), 3) ||
+    searchShallow(downloads, (f) => f === 'anydesk.exe' || (f.startsWith('anydesk') && f.endsWith('.exe')), 2);
+
+  return { putty, winbox4, winbox3, thedude, anydesk };
 }
 
 export function getDefaultWebs(): WebAppItem[] {
@@ -401,7 +450,7 @@ export function getDefaultWebs(): WebAppItem[] {
 }
 
 export function getDefaultTools(skipDetect = false): LocalToolItem[] {
-  const detected = skipDetect ? { putty: '', winbox4: '', winbox3: '', thedude: '' } : detectSystemTools();
+  const detected = skipDetect ? { putty: '', winbox4: '', winbox3: '', thedude: '', anydesk: '' } : detectSystemTools();
   return [
     {
       id: 'winbox4',
@@ -441,6 +490,16 @@ export function getDefaultTools(skipDetect = false): LocalToolItem[] {
       kind: 'thedude',
       color: '#4f46e5',
       icon: 'network',
+      embedInApp: true,
+    },
+    {
+      id: 'anydesk',
+      name: 'AnyDesk',
+      subtitle: 'Escritorio remoto',
+      path: detected.anydesk || '',
+      kind: 'anydesk',
+      color: '#ef4444',
+      icon: 'monitor',
       embedInApp: true,
     },
   ];
@@ -554,6 +613,7 @@ export class ConfigStore {
         const needsV6Migration = prevStyleVersion < 6;
         const needsV7Migration = prevStyleVersion < 7;
         const needsV9Migration = prevStyleVersion < 9;
+        const needsV10Migration = prevStyleVersion < 10;
         if (needsV2Migration && !migratedWebs.some((w) => w.url.toLowerCase().includes('whatsapp.com'))) {
           const defaultWa = defaults.webs.find((w) => w.id === 'whatsapp');
           if (defaultWa) migratedWebs.push(defaultWa);
@@ -656,6 +716,23 @@ export class ConfigStore {
           }
         }
 
+        // v10: ensure AnyDesk is present in tools list if not already configured
+        if (
+          needsV10Migration &&
+          !merged.tools.some(
+            (t) =>
+              t.id === 'anydesk' ||
+              t.kind === 'anydesk' ||
+              t.name.toLowerCase().includes('anydesk') ||
+              path.basename(t.path || '').toLowerCase().startsWith('anydesk'),
+          )
+        ) {
+          const defaultAnydesk = defaults.tools.find((t) => t.id === 'anydesk');
+          if (defaultAnydesk) {
+            merged.tools = [...merged.tools, defaultAnydesk];
+          }
+        }
+
         // v6: ensure Proxmox & NetBox are present natively if not already configured
         if (needsV6Migration) {
           if (
@@ -707,12 +784,13 @@ export class ConfigStore {
             if (next.kind === 'winbox4' && detected.winbox4) next = { ...next, path: detected.winbox4 };
             if (next.kind === 'winbox3' && detected.winbox3) next = { ...next, path: detected.winbox3 };
             if (next.kind === 'thedude' && detected.thedude) next = { ...next, path: detected.thedude };
+            if (next.kind === 'anydesk' && detected.anydesk) next = { ...next, path: detected.anydesk };
           }
           return next;
         });
 
         merged.tools = enrichToolsWithExists(merged.tools);
-        if (needsV2Migration || needsV3Migration || needsV4Migration || needsV5Migration || needsV6Migration || needsV7Migration || needsV9Migration || hasMissingPath) {
+        if (needsV2Migration || needsV3Migration || needsV4Migration || needsV5Migration || needsV6Migration || needsV7Migration || needsV9Migration || needsV10Migration || hasMissingPath) {
           this.writeSync(merged);
         }
         return merged;
@@ -838,6 +916,7 @@ export class ConfigStore {
       if (tool.kind === 'winbox4' && detected.winbox4) return { ...tool, path: detected.winbox4 };
       if (tool.kind === 'winbox3' && detected.winbox3) return { ...tool, path: detected.winbox3 };
       if (tool.kind === 'thedude' && detected.thedude) return { ...tool, path: detected.thedude };
+      if (tool.kind === 'anydesk' && detected.anydesk) return { ...tool, path: detected.anydesk };
       if (/whatsapp/i.test(tool.id) || /whatsapp/i.test(tool.name)) {
         const wa = detectWhatsAppPath();
         if (wa?.path) return { ...tool, path: wa.path };

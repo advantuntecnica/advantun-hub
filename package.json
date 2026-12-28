@@ -1,6 +1,6 @@
 {
   "name": "advantun-hub",
-  "version": "1.8.4",
+  "version": "1.9.0",
   "desktopName": "advantun-hub.desktop",
   "description": "Advantun Hub - Centro de trabajo unificado para Windows y Linux",
   "main": "dist-electron/electron/main.js",
@@ -11,6 +11,7 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "build:renderer": "vite build",
     "build:linux-host": "gcc -O2 -Wall -Wextra -o assets/EmbedHostLinux native/EmbedHostLinux.c -lX11 -lm && chmod +x assets/EmbedHostLinux",
+    "build:win-host": "powershell -NoProfile -Command \"$csc = \\\"$env:WINDIR\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe\\\"; $wpf = \\\"$env:WINDIR\\Microsoft.NET\\Framework64\\v4.0.30319\\WPF\\\"; & $csc /nologo /optimize+ /platform:x64 /target:exe /out:assets\\EmbedHost.exe /r:System.dll /r:System.Core.dll /r:\\\"$wpf\\WindowsBase.dll\\\" /r:\\\"$wpf\\UIAutomationClient.dll\\\" /r:\\\"$wpf\\UIAutomationTypes.dll\\\" native\\EmbedHost.cs\"",
     "build": "npm run build:renderer && npm run build:electron",
     "prepare:tools": "node scripts/prepare-bundled-tools.mjs",
     "prepare:tools:win": "node scripts/prepare-bundled-tools.mjs --platform win32",
@@ -92,8 +93,8 @@
       "category": "Network;Utility;",
       "maintainer": "Advantun <tecnica@advantun.com>",
       "vendor": "Advantun",
-      "synopsis": "Centro de trabajo unificado ISP con WinBox, PuTTY y The Dude",
-      "description": "Advantun Hub centraliza plataformas web ISP y herramientas locales de red (WinBox 4, WinBox 3, PuTTY y The Dude 7.14.3).",
+      "synopsis": "Centro de trabajo unificado ISP con WinBox, PuTTY, The Dude y AnyDesk",
+      "description": "Advantun Hub centraliza plataformas web ISP y herramientas locales de red (WinBox 4, WinBox 3, PuTTY, The Dude 7.14.3 y AnyDesk).",
       "desktop": {
         "entry": {
           "Name": "Advantun Hub",

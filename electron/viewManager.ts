@@ -1884,7 +1884,8 @@ export class ViewManager {
 
         const rxPass = /(pass|pwd|clave|contrase|secret|pin\\b|token|codigo|código)/i;
         const rxUser = /(user|usr|uname|login|logon|email|e-mail|mail|correo|usuario|account|cuenta|ident|dni|cuit|admin|operador|nick|handle)/i;
-        const rxAvoid = /(search|buscar|filter|filtrar|captch|otp|2fa|promo|coupon|cupon|phone|telefono|teléfono|chat|mensaje|message|comment|comentario|url\\b|host\\b)/i;
+        const rxAvoid = /(search|buscar|filter|filtrar|captch|otp|2fa|promo|coupon|cupon|phone|telefono|teléfono|chat|mensaje|message|comment|comentario|url\\b|host\\b|ssid|essid|bssid|wifi|wi-?fi|wlan|wireless|pppoe|snmp|vlan|channel|canal)/i;
+        const rxAvoidPass = /(wifi|wi-?fi|wlan|wireless|ssid|essid|bssid|wpa2?|wpa3|wep|psk|pre-?shared|passphrase|network[_\\s-]?key|pppoe|snmp|community|tr-?069|api[_\\s-]?key|apikey|webhook|bot[_\\s-]?token|new[_\\s-]?pass|confirm[_\\s-]?pass|repeat[_\\s-]?pass|old[_\\s-]?pass|otp|2fa|totp|mfa|captcha)/i;
 
         const inputs = [];
         collectInputs(document, inputs);
@@ -1898,6 +1899,8 @@ export class ViewManager {
           if (t === 'password') passScore += 140;
           if (ac.includes('password')) passScore += 100;
           if (rxPass.test(hint)) passScore += 75;
+          if (ac.includes('new-password') || ac.includes('one-time-code')) passScore -= 180;
+          if (rxAvoidPass.test(hint)) passScore -= 180;
           if (t === 'search' || t === 'email') passScore -= 100;
 
           let userScore = 0;
