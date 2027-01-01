@@ -1,6 +1,6 @@
 {
   "name": "advantun-hub",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "desktopName": "advantun-hub.desktop",
   "description": "Advantun Hub - Centro de trabajo unificado para Windows y Linux",
   "main": "dist-electron/electron/main.js",

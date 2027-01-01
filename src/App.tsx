@@ -108,6 +108,8 @@ export const App: React.FC = () => {
   const [credentialPrompt, setCredentialPrompt] = useState<CredentialSavePromptEvent | null>(null);
   const [showNetmonMonitor, setShowNetmonMonitor] = useState(false);
   const [netmonState, setNetmonState] = useState<NetMonMonitorState | null>(null);
+  const [showRemindersPopup, setShowRemindersPopup] = useState(false);
+  const [remindersNowTick, setRemindersNowTick] = useState(() => Date.now());
 
   const [showFind, setShowFind] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -128,6 +130,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     netToolsStore.ensureInitialized();
+  }, []);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setRemindersNowTick(Date.now()), 30_000);
+    return () => window.clearInterval(id);
   }, []);
 
   const configRef = useRef<AppConfig | null>(null);
@@ -226,6 +233,17 @@ export const App: React.FC = () => {
     const unsubFeedback = window.hubAPI.onFeedbackStateChanged(setFeedbackState);
     const unsubNetmon = window.hubAPI.onNetmonStateUpdated(setNetmonState);
     const unsubNetmonPopup = window.hubAPI.onNetmonPopupStateChange(setShowNetmonMonitor);
+    const unsubRemindersPopup = window.hubAPI.onRemindersPopupStateChange(setShowRemindersPopup);
+    const unsubReminderDue = window.hubAPI.onReminderDue(() => {
+      setRemindersNowTick(Date.now());
+      const cfg = configRef.current;
+      if (cfg?.notificationSoundEnabled !== false) {
+        playNotificationSound(
+          cfg?.notificationSoundStyle || 'crystal-chime',
+          cfg?.notificationVolume ?? 85,
+        );
+      }
+    });
 
     return () => {
       mounted = false;
@@ -249,6 +267,8 @@ export const App: React.FC = () => {
       unsubFeedback();
       unsubNetmon();
       unsubNetmonPopup();
+      unsubRemindersPopup();
+      unsubReminderDue();
     };
   }, [showToast]);
 
@@ -389,7 +409,7 @@ export const App: React.FC = () => {
     showMultiScreen ||
     isDraggingSplit;
 
-  // Global shortcuts Ctrl+Shift+N (Shift Notes), Ctrl+Shift+H (Activity History) & Escape to close
+  // Global shortcuts Ctrl+Shift+N (Shift Notes), Ctrl+Shift+H (Activity History), Ctrl+Shift+L (Reminders) & Escape to close
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
@@ -399,6 +419,7 @@ export const App: React.FC = () => {
         setShowHistory(false);
         setShowFeedback(false);
         window.hubAPI.netmonPopupClose();
+        window.hubAPI.remindersPopupClose();
         setShowNotes((prev) => !prev);
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
         e.preventDefault();
@@ -407,17 +428,27 @@ export const App: React.FC = () => {
         setShowNotes(false);
         setShowFeedback(false);
         window.hubAPI.netmonPopupClose();
+        window.hubAPI.remindersPopupClose();
         setShowHistory((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setShowPalette(false);
+        setShowMultiScreen(false);
+        setShowNotes(false);
+        setShowHistory(false);
+        setShowFeedback(false);
+        void window.hubAPI.remindersPopupToggle();
       } else if (e.key === 'Escape') {
         if (showNotes) setShowNotes(false);
         if (showHistory) setShowHistory(false);
         if (showFeedback) setShowFeedback(false);
         if (showNetmonMonitor) window.hubAPI.netmonPopupClose();
+        if (showRemindersPopup) window.hubAPI.remindersPopupClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showNotes, showHistory, showFeedback, showNetmonMonitor]);
+  }, [showNotes, showHistory, showFeedback, showNetmonMonitor, showRemindersPopup]);
 
   const syncLayout = useCallback(() => {
     if (!config) return;
@@ -1013,6 +1044,8 @@ export const App: React.FC = () => {
         void window.hubAPI.updaterDownload();
       } else if (t.actionType === 'install-app-update') {
         void window.hubAPI.updaterInstallAndRestart();
+      } else if (t.actionType === 'open-reminders') {
+        void window.hubAPI.remindersPopupOpen();
       }
       setToast(null);
     },
@@ -2156,6 +2189,16 @@ export const App: React.FC = () => {
         netmonOpen={showNetmonMonitor}
         onToggleNetmonMonitor={() => {
           void window.hubAPI.netmonPopupToggle();
+        }}
+        remindersPendingCount={(config.reminders || []).filter((r) => !r.completed).length}
+        remindersDueCount={
+          (config.reminders || []).filter(
+            (r) => !r.completed && typeof r.dueAt === 'number' && Number.isFinite(r.dueAt) && r.dueAt <= remindersNowTick,
+          ).length
+        }
+        remindersOpen={showRemindersPopup}
+        onToggleReminders={() => {
+          void window.hubAPI.remindersPopupToggle();
         }}
         sidebarPosition={config.sidebarPosition || 'left'}
         onCycleSidebarPosition={() => {

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, screen, session, shell, type MenuItemConstructorOptions } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, screen, session, shell, type MenuItemConstructorOptions } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
@@ -56,6 +56,7 @@ import {
   type PingRequest,
   type PlatformNotificationPayload,
   type PortScanRequest,
+  type ReminderItem,
   type TracertRequest,
   type VaultActiveContext,
   type VaultAutofillResult,
@@ -75,6 +76,8 @@ import { CompanionManager } from './companionManager';
 import { FeedbackService } from './feedbackService';
 import { NetMonMonitorService } from './netmonMonitor';
 import { NetMonPopupManager } from './netmonPopupManager';
+import { ReminderScheduler } from './reminderScheduler';
+import { RemindersPopupManager } from './remindersPopupManager';
 import { ConfigStore, findExecutableInDirectory, normalizeUiZoom } from './configStore';
 import { CustomProfileVault } from './customProfileVault';
 import { EmbedManager, type EmbedWindowSlot } from './embedManager';
@@ -136,6 +139,8 @@ let driveAutoUpdater: DriveAutoUpdater | null = null;
 let feedbackService: FeedbackService | null = null;
 let netmonMonitor: NetMonMonitorService | null = null;
 let netmonPopupManager: NetMonPopupManager | null = null;
+let remindersPopupManager: RemindersPopupManager | null = null;
+let reminderScheduler: ReminderScheduler | null = null;
 let companionManager: CompanionManager | null = null;
 let vaultPopupManager: VaultPopupManager | null = null;
 let passwordVault: PasswordVault;
@@ -339,6 +344,7 @@ function sendConfigUpdate(cfg: AppConfig): void {
   if (nmWc && !nmWc.isDestroyed()) {
     try { nmWc.send('config:updated', cfg); } catch {}
   }
+  remindersPopupManager?.sendConfig(cfg);
 }
 
 function broadcastVaultUpdated(entries?: VaultEntrySummary[]): void {
@@ -1792,6 +1798,7 @@ function createWindow(): void {
   mainWindow.on('resize', () => {
     vaultPopupManager?.hide();
     netmonPopupManager?.hide();
+    remindersPopupManager?.handleParentMoveOrResize();
     scheduleSaveBounds();
     scheduleSyncAllLayouts();
   });
@@ -1800,6 +1807,7 @@ function createWindow(): void {
     // Only hide popup, sync companion position, and debounce bounds/display check.
     vaultPopupManager?.hide();
     netmonPopupManager?.hide();
+    remindersPopupManager?.handleParentMoveOrResize();
     scheduleSaveBounds();
     companionManager?.syncPosition();
     if (secondaryWindows.size > 0) {
@@ -1831,6 +1839,7 @@ function createWindow(): void {
   mainWindow.on('minimize', () => {
     vaultPopupManager?.hide();
     netmonPopupManager?.hide();
+    remindersPopupManager?.hide();
     companionManager?.syncPosition();
   });
   mainWindow.on('restore', () => {
@@ -1889,7 +1898,18 @@ function createWindow(): void {
           broadcastToWorkspaces('netmon-popup:state', open);
         },
       );
+      remindersPopupManager = new RemindersPopupManager(
+        mainWindow,
+        path.join(__dirname, 'preload.js'),
+        process.env.VITE_DEV_SERVER_URL,
+        path.join(__dirname, '..', '..', 'dist', 'index.html'),
+        (open) => {
+          broadcastToWorkspaces('reminders-popup:state', open);
+        },
+        configStore.get().sidebarPosition === 'bottom' ? 48 : 0,
+      );
       setTimeout(() => vaultPopupManager?.prewarm(), 1100);
+      setTimeout(() => remindersPopupManager?.prewarm(), 1350);
     }
     setTimeout(() => {
       viewManager?.preloadBackgroundWebs();
@@ -1911,6 +1931,9 @@ function createWindow(): void {
     vaultPopupManager = null;
     netmonPopupManager?.destroy();
     netmonPopupManager = null;
+    remindersPopupManager?.destroy();
+    remindersPopupManager = null;
+    reminderScheduler?.stop();
     companionManager?.destroy();
     companionManager = null;
     embedManager?.closeAll();
@@ -1980,6 +2003,7 @@ function registerIpcHandlers(): void {
       if (partial.netmonDevices) void netmonMonitor?.refreshAll();
     }
     companionManager?.setExtraBottomMargin(next.sidebarPosition === 'bottom' ? 48 : 0);
+    remindersPopupManager?.setExtraBottomMargin(next.sidebarPosition === 'bottom' ? 48 : 0);
     sendConfigUpdate(next);
     viewManager?.syncWithConfig(next);
     syncAllLayouts();
@@ -2001,6 +2025,7 @@ function registerIpcHandlers(): void {
     companionManager?.setEnabled(next.companionEnabled !== false);
     applyUiZoomAll(next.uiZoom ?? 1);
     companionManager?.setExtraBottomMargin(next.sidebarPosition === 'bottom' ? 48 : 0);
+    remindersPopupManager?.setExtraBottomMargin(next.sidebarPosition === 'bottom' ? 48 : 0);
     sendConfigUpdate(next);
     viewManager?.syncWithConfig(next);
     syncAllLayouts();
@@ -3438,6 +3463,7 @@ function registerIpcHandlers(): void {
     netmonMonitor?.probeDevice(url),
   );
   ipcMain.handle('netmon-popup:toggle', () => {
+    remindersPopupManager?.hide();
     return netmonPopupManager?.toggle() ?? false;
   });
   ipcMain.on('netmon-popup:close', () => {
@@ -3456,6 +3482,22 @@ function registerIpcHandlers(): void {
       mainWindow.focus();
       mainWindow.webContents.send('netmon:open-url', url);
     }
+  });
+
+  ipcMain.handle('reminders-popup:toggle', () => {
+    netmonPopupManager?.hide();
+    return remindersPopupManager?.toggle() ?? false;
+  });
+  ipcMain.handle('reminders-popup:open', () => {
+    netmonPopupManager?.hide();
+    remindersPopupManager?.show();
+    return true;
+  });
+  ipcMain.on('reminders-popup:close', () => {
+    remindersPopupManager?.hide();
+  });
+  ipcMain.on('reminders-popup:set-pinned', (_event, pinned: boolean) => {
+    remindersPopupManager?.setPinned(Boolean(pinned));
   });
 }
 
@@ -3504,7 +3546,10 @@ app.whenReady().then(() => {
     () => {
       configStore?.flushSync();
       feedbackService?.stop();
+      reminderScheduler?.stop();
       vaultPopupManager?.destroy();
+      netmonPopupManager?.destroy();
+      remindersPopupManager?.destroy();
       companionManager?.destroy();
       netToolsManager?.dispose();
       googleApiService?.dispose();
@@ -3537,6 +3582,51 @@ app.whenReady().then(() => {
   createWindow();
   driveAutoUpdater.startBackgroundPolling();
   feedbackService.startBackgroundPolling();
+  reminderScheduler = new ReminderScheduler({
+    getReminders: () => configStore.get().reminders || [],
+    markNotified: (ids, now) => {
+      const idSet = new Set(ids);
+      const current = configStore.get().reminders || [];
+      const updated = current.map((r) => (idSet.has(r.id) ? { ...r, notifiedAt: now, updatedAt: now } : r));
+      const next = configStore.update({ reminders: updated });
+      sendConfigUpdate(next);
+    },
+    onDue: (reminder: ReminderItem) => {
+      const lang = configStore.get().language;
+      broadcastToWorkspaces('reminder:due', reminder);
+      const body = reminder.notes?.trim() || tr(lang, 'Recordatorio personal vencido.', 'Personal reminder is due.');
+      const title = tr(lang, `Recordatorio: ${reminder.title}`, `Reminder: ${reminder.title}`);
+      sendToast({
+        id: `reminder-${reminder.id}-${Date.now()}`,
+        type: reminder.priority === 'high' ? 'warning' : 'info',
+        title,
+        message: body,
+        actionLabel: tr(lang, 'Ver recordatorios', 'Open reminders'),
+        actionType: 'open-reminders',
+      });
+
+      if (mainWindow && !mainWindow.isDestroyed() && (!mainWindow.isFocused() || mainWindow.isMinimized())) {
+        mainWindow.flashFrame(true);
+        if (Notification.isSupported()) {
+          try {
+            const osNotif = new Notification({ title, body });
+            osNotif.on('click', () => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                if (mainWindow.isMinimized()) mainWindow.restore();
+                mainWindow.focus();
+                netmonPopupManager?.hide();
+                remindersPopupManager?.show();
+              }
+            });
+            osNotif.show();
+          } catch {
+            // ignore OS notification failure
+          }
+        }
+      }
+    },
+  });
+  reminderScheduler.start();
   netmonMonitor = new NetMonMonitorService(
     () => configStore.get(),
     (st) => {
@@ -3584,10 +3674,12 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   driveAutoUpdater?.stop();
   feedbackService?.stop();
+  reminderScheduler?.stop();
   netmonMonitor?.stop();
   configStore?.flushSync();
   vaultPopupManager?.destroy();
   netmonPopupManager?.destroy();
+  remindersPopupManager?.destroy();
   companionManager?.destroy();
   netToolsManager?.dispose();
   googleApiService?.dispose();
@@ -3595,9 +3687,11 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  reminderScheduler?.stop();
   configStore?.flushSync();
   vaultPopupManager?.destroy();
   netmonPopupManager?.destroy();
+  remindersPopupManager?.destroy();
   companionManager?.destroy();
   netToolsManager?.dispose();
   googleApiService?.dispose();

@@ -28,6 +28,7 @@ import type {
   NetToolsEvent,
   PingRequest,
   PortScanRequest,
+  ReminderItem,
   SubTabsSnapshot,
   TracertRequest,
   VaultEntryInput,
@@ -245,6 +246,13 @@ const api: ElectronAPI = {
   onNetmonPopupStateChange: (cb) => subscribe<boolean>('netmon-popup:state', cb),
   onNetmonOpenSettings: (cb) => subscribe<void>('netmon:open-settings', cb),
   onNetmonOpenUrl: (cb) => subscribe<string>('netmon:open-url', cb),
+
+  remindersPopupToggle: () => ipcRenderer.invoke('reminders-popup:toggle'),
+  remindersPopupOpen: () => ipcRenderer.invoke('reminders-popup:open'),
+  remindersPopupClose: () => ipcRenderer.send('reminders-popup:close'),
+  remindersPopupSetPinned: (pinned: boolean) => ipcRenderer.send('reminders-popup:set-pinned', Boolean(pinned)),
+  onRemindersPopupStateChange: (cb) => subscribe<boolean>('reminders-popup:state', cb),
+  onReminderDue: (cb) => subscribe<ReminderItem>('reminder:due', cb),
 
   windowMinimize: () => ipcRenderer.send('window:minimize'),
   windowToggleMaximize: () => ipcRenderer.send('window:toggle-maximize'),

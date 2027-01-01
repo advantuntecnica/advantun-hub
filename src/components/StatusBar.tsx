@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  AlarmClock,
   AlertCircle,
   Bell,
   BellOff,
+  BellRing,
   CheckCircle2,
   Clock,
   Code2,
@@ -65,6 +67,10 @@ interface StatusBarProps {
   netmonAlertLevel?: 'ok' | 'warn' | 'crit' | 'idle';
   netmonOpen?: boolean;
   onToggleNetmonMonitor?: () => void;
+  remindersPendingCount?: number;
+  remindersDueCount?: number;
+  remindersOpen?: boolean;
+  onToggleReminders?: () => void;
   sidebarPosition?: SidebarPosition;
   onCycleSidebarPosition?: () => void;
 }
@@ -100,6 +106,10 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   netmonAlertLevel = 'idle',
   netmonOpen = false,
   onToggleNetmonMonitor,
+  remindersPendingCount = 0,
+  remindersDueCount = 0,
+  remindersOpen = false,
+  onToggleReminders,
   sidebarPosition = 'left',
   onCycleSidebarPosition,
 }) => {
@@ -422,6 +432,37 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             </button>
           )}
 
+          {onToggleReminders && (
+            <button
+              type="button"
+              onClick={onToggleReminders}
+              title={L(
+                'Recordatorios personales (Ctrl+Shift+L)',
+                'Personal reminders (Ctrl+Shift+L)',
+              )}
+              className={`exp-btn h-[21px] px-2 text-[10.5px] font-semibold flex items-center gap-1.5 shrink-0 ${
+                remindersOpen ? 'exp-btn-active' : remindersDueCount > 0 ? 'text-amber-400 bg-amber-500/10' : ''
+              }`}
+            >
+              {remindersDueCount > 0 ? (
+                <>
+                  <span className="w-[6px] h-[6px] rounded-full bg-amber-400 animate-pulse shrink-0" />
+                  <BellRing size={11} className="text-amber-400" />
+                </>
+              ) : (
+                <AlarmClock size={11} />
+              )}
+              <span>{L('Recordatorios', 'Reminders')}</span>
+              {remindersDueCount > 0 ? (
+                <span className="font-mono text-[9.5px] px-1 rounded bg-amber-500/25 text-amber-300 font-bold">
+                  {remindersDueCount}
+                </span>
+              ) : remindersPendingCount > 0 ? (
+                <span className="font-mono text-[9.5px] opacity-80">({remindersPendingCount})</span>
+              ) : null}
+            </button>
+          )}
+
           {onToggleNetmonMonitor && (
             <button
               type="button"
@@ -542,6 +583,35 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
           </button>
         )}
       </div>
+
+      {onToggleReminders && (
+        <button
+          type="button"
+          onClick={onToggleReminders}
+          title={L(
+            'Recordatorios personales (Ctrl+Shift+L)',
+            'Personal reminders (Ctrl+Shift+L)',
+          )}
+          className={`win-btn h-[19px] px-2 text-[10px] font-bold flex items-center gap-1 shrink-0 ${
+            remindersOpen ? 'win-btn-pressed' : remindersDueCount > 0 ? 'text-amber-700 dark:text-amber-400' : ''
+          }`}
+        >
+          {remindersDueCount > 0 ? (
+            <>
+              <span className="w-[6px] h-[6px] rounded-full bg-amber-500 animate-pulse shrink-0" />
+              <BellRing size={10} />
+            </>
+          ) : (
+            <AlarmClock size={10} />
+          )}
+          <span>{L('Recordatorios', 'Reminders')}</span>
+          {remindersDueCount > 0 ? (
+            <span className="font-mono text-[9.5px]">({remindersDueCount})</span>
+          ) : remindersPendingCount > 0 ? (
+            <span className="font-mono text-[9.5px] opacity-80">({remindersPendingCount})</span>
+          ) : null}
+        </button>
+      )}
 
       {onToggleNetmonMonitor && (
         <button

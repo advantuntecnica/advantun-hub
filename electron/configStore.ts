@@ -6,11 +6,41 @@ import { detectWhatsAppPath, isShellAppsFolderUri, resolveWindowsAppsExeToShellU
 import { normalizeCompanionCharacter } from '../shared/companions';
 import { normalizeLanguage } from '../shared/i18n';
 import { inferPlatformCategory } from '../shared/platforms';
-import { DEFAULT_CUSTOM_THEME, type AppConfig, type AppTheme, type LocalToolItem, type WebAppItem } from '../shared/types';
+import { DEFAULT_CUSTOM_THEME, type AppConfig, type AppTheme, type LocalToolItem, type ReminderItem, type ReminderPriority, type WebAppItem } from '../shared/types';
 
 const CONFIG_FILENAME = 'advantun-hub-config.json';
 const CURRENT_UI_STYLE_VERSION = 10; // v10: Add bundled native AnyDesk (.exe on Windows, native binary on Linux)
 const VALID_THEMES = new Set<AppTheme>(['win95', 'win95-dark', 'dark', 'light', 'custom']);
+const VALID_REMINDER_PRIORITIES = new Set<ReminderPriority>(['low', 'normal', 'high']);
+
+function sanitizeReminders(raw: unknown): ReminderItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ReminderItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== 'string' || !r.id.trim() || typeof r.title !== 'string' || !r.title.trim()) continue;
+    const priority: ReminderPriority =
+      typeof r.priority === 'string' && VALID_REMINDER_PRIORITIES.has(r.priority as ReminderPriority)
+        ? (r.priority as ReminderPriority)
+        : 'normal';
+    const createdAt = typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : Date.now();
+    const updatedAt = typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : createdAt;
+    out.push({
+      id: r.id.trim(),
+      title: r.title.trim(),
+      notes: typeof r.notes === 'string' && r.notes.trim() ? r.notes : undefined,
+      dueAt: typeof r.dueAt === 'number' && Number.isFinite(r.dueAt) ? r.dueAt : null,
+      priority,
+      completed: Boolean(r.completed),
+      completedAt: typeof r.completedAt === 'number' && Number.isFinite(r.completedAt) ? r.completedAt : null,
+      notifiedAt: typeof r.notifiedAt === 'number' && Number.isFinite(r.notifiedAt) ? r.notifiedAt : null,
+      createdAt,
+      updatedAt,
+    });
+  }
+  return out;
+}
 
 export function normalizeUiZoom(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return 1;
@@ -534,6 +564,7 @@ export function createDefaultConfig(skipDetect = false): AppConfig {
     platformGroupByCategory: false,
     uiEffects: 'full',
     shiftNotes: [],
+    reminders: [],
     activityHistory: [],
     netmonDevices: [],
     netmonMonitorIntervalMin: 5,
@@ -681,6 +712,7 @@ export class ConfigStore {
           uiEffects:
             parsed.uiEffects === 'reduced' || parsed.uiEffects === 'off' ? parsed.uiEffects : 'full',
           shiftNotes: Array.isArray(parsed.shiftNotes) ? parsed.shiftNotes : [],
+          reminders: sanitizeReminders(parsed.reminders),
           activityHistory: Array.isArray(parsed.activityHistory) ? parsed.activityHistory.slice(0, 20) : [],
           netmonDevices: Array.isArray(parsed.netmonDevices) ? parsed.netmonDevices : [],
           netmonMonitorIntervalSec:

@@ -8,9 +8,10 @@ const winId = params.get('winId') || '';
 const isCompanionMode = mode === 'companion';
 const isVaultPopupMode = mode === 'vault-popup';
 const isNetmonPopupMode = mode === 'netmon-popup';
+const isRemindersPopupMode = mode === 'reminders-popup';
 const isSecondaryMode = mode === 'secondary' && Boolean(winId);
 
-if (isCompanionMode || isVaultPopupMode || isNetmonPopupMode) {
+if (isCompanionMode || isVaultPopupMode || isNetmonPopupMode || isRemindersPopupMode) {
   document.documentElement.classList.add('companion-mode');
 }
 
@@ -26,6 +27,9 @@ const LazyVaultPopup = lazy(() =>
 const LazyNetMonPopup = lazy(() =>
   import('./components/NetMonPopup').then((m) => ({ default: m.NetMonPopup })),
 );
+const LazyRemindersPopup = lazy(() =>
+  import('./components/RemindersPopup').then((m) => ({ default: m.RemindersPopup })),
+);
 const LazySecondaryWindow = lazy(() =>
   import('./components/SecondaryWindow').then((m) => ({ default: m.SecondaryWindow })),
 );
@@ -39,6 +43,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         <LazyVaultPopup />
       ) : isNetmonPopupMode ? (
         <LazyNetMonPopup />
+      ) : isRemindersPopupMode ? (
+        <LazyRemindersPopup />
       ) : isSecondaryMode ? (
         <LazySecondaryWindow windowId={winId} />
       ) : (

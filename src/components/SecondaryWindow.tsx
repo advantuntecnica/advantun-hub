@@ -90,6 +90,8 @@ export const SecondaryWindow: React.FC<SecondaryWindowProps> = ({ windowId }) =>
   const [findResult, setFindResult] = useState<FindResultEvent | null>(null);
   const [toast, setToast] = useState<AppToastEvent | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [showRemindersPopup, setShowRemindersPopup] = useState(false);
+  const [remindersNowTick, setRemindersNowTick] = useState(() => Date.now());
 
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [dragRatio, setDragRatio] = useState(0.5);
@@ -106,7 +108,12 @@ export const SecondaryWindow: React.FC<SecondaryWindowProps> = ({ windowId }) =>
   useEffect(() => {
     netToolsStore.ensureInitialized();
     void window.hubAPI.googleApiGetStatus().then(setGoogleApiStatus);
-    return window.hubAPI.onGoogleApiStatusUpdated(setGoogleApiStatus);
+    const id = window.setInterval(() => setRemindersNowTick(Date.now()), 30_000);
+    const unsubG = window.hubAPI.onGoogleApiStatusUpdated(setGoogleApiStatus);
+    return () => {
+      window.clearInterval(id);
+      unsubG();
+    };
   }, []);
 
   const showToast = useCallback((nextToast: AppToastEvent) => {
@@ -158,6 +165,7 @@ export const SecondaryWindow: React.FC<SecondaryWindowProps> = ({ windowId }) =>
     const unsubVault = window.hubAPI.onVaultUpdated(() => setVaultRefreshTick((n) => n + 1));
     const unsubCustomVault = window.hubAPI.onCustomVaultUpdated((list) => setCustomVaultCount(list.length));
     const unsubPopup = window.hubAPI.onVaultPopupStateChange(setVaultPopupOpen);
+    const unsubRemindersPopup = window.hubAPI.onRemindersPopupStateChange(setShowRemindersPopup);
 
     return () => {
       mounted = false;
@@ -173,6 +181,7 @@ export const SecondaryWindow: React.FC<SecondaryWindowProps> = ({ windowId }) =>
       unsubVault();
       unsubCustomVault();
       unsubPopup();
+      unsubRemindersPopup();
     };
   }, [windowId, showToast]);
 
@@ -720,6 +729,8 @@ export const SecondaryWindow: React.FC<SecondaryWindowProps> = ({ windowId }) =>
         handleSelectItem(t.actionPayload);
       } else if (t.actionType === 'open-google-workspace') {
         handleOpenGoogleWorkspace(t.actionPayload);
+      } else if (t.actionType === 'open-reminders') {
+        void window.hubAPI.remindersPopupOpen();
       }
       setToast(null);
     },
@@ -1424,6 +1435,16 @@ export const SecondaryWindow: React.FC<SecondaryWindowProps> = ({ windowId }) =>
           onToggleCompanion={() => saveConfig({ companionEnabled: config.companionEnabled === false })}
           onChangeUiZoom={handleChangeUiZoom}
           onOpenAppearanceSettings={() => handleOpenSettings('general')}
+          remindersPendingCount={(config.reminders || []).filter((r) => !r.completed).length}
+          remindersDueCount={
+            (config.reminders || []).filter(
+              (r) => !r.completed && typeof r.dueAt === 'number' && Number.isFinite(r.dueAt) && r.dueAt <= remindersNowTick,
+            ).length
+          }
+          remindersOpen={showRemindersPopup}
+          onToggleReminders={() => {
+            void window.hubAPI.remindersPopupToggle();
+          }}
         />
       </div>
     </I18nProvider>

@@ -28,8 +28,10 @@ interface NotificationBaseline {
   settled: boolean;
   alertKeys: Set<string>;
   badgeSum: number;
+  badgeDipStrikes: number;
   toastKeys: Set<string>;
   lastTitleCount: number;
+  titleDipStrikes: number;
 }
 
 export interface ViewWindowSlot {
@@ -301,10 +303,30 @@ const DOM_MONITOR_SCRIPT = `
         'header .badge',
         '.navbar .label-danger',
         '.navbar .label-warning',
-        '.badge-danger',
-        '.bg-danger.badge',
-        '.badge.bg-red-500',
-        '.badge.bg-red-600'
+        'header .badge-danger',
+        'nav .badge-danger',
+        'aside .badge-danger',
+        '.navbar .badge-danger',
+        '[class*="notif" i] .badge-danger',
+        '[aria-label*="notif" i] .badge-danger',
+        'header .bg-danger.badge',
+        'nav .bg-danger.badge',
+        'aside .bg-danger.badge',
+        '.navbar .bg-danger.badge',
+        '[class*="notif" i] .bg-danger.badge',
+        '[aria-label*="notif" i] .bg-danger.badge',
+        'header .badge.bg-red-500',
+        'nav .badge.bg-red-500',
+        'aside .badge.bg-red-500',
+        '.navbar .badge.bg-red-500',
+        '[class*="notif" i] .badge.bg-red-500',
+        '[aria-label*="notif" i] .badge.bg-red-500',
+        'header .badge.bg-red-600',
+        'nav .badge.bg-red-600',
+        'aside .badge.bg-red-600',
+        '.navbar .badge.bg-red-600',
+        '[class*="notif" i] .badge.bg-red-600',
+        '[aria-label*="notif" i] .badge.bg-red-600'
       ].join(',');
       document.querySelectorAll(combinedBadgeSelector).forEach((el) => {
         if (countedEls.has(el)) return;
@@ -328,6 +350,7 @@ const DOM_MONITOR_SCRIPT = `
         if (!isVisible(el)) return;
         const raw = (el.textContent || '').replace(/\\s+/g, ' ').trim();
         if (!raw || raw.length < 4 || raw.length > 220) return;
+        if (/cargando|loading|actualiz|updated|updating|sincroniz|synced|guardado|saved|copiado|copied|reconectando|reconnecting|conectado|connected/i.test(raw)) return;
         const key = normalizeKey(raw);
         if (key && !seenToasts.has(key)) {
           seenToasts.add(key);
@@ -362,6 +385,7 @@ export class ViewManager {
   private isPolling = false;
   private lastPlatformNotifAt = new Map<string, number>();
   private recentPlatformKeys = new Map<string, number>();
+  private recentNativeKeys = new Map<string, number>();
   private getConfig: () => AppConfig;
   private getWindowSlots?: () => ViewWindowSlot[];
   private broadcastToWorkspaces?: (channel: string, payload: unknown) => void;
@@ -684,37 +708,51 @@ export class ViewManager {
         if (!parentWeb || parentWeb.notificationsEnabled === false) return;
 
         const now = Date.now();
-        // Limpieza ocasional del mapa de deduplicación
-        if (this.recentPlatformKeys.size > 100) {
+        const isOrdy = payload.platform === 'ordy';
+        // Limpieza ocasional del mapa de deduplicación (conservar entradas de Ordy hasta 6 min)
+        if (this.recentPlatformKeys.size > 120) {
           for (const [k, ts] of this.recentPlatformKeys.entries()) {
-            if (now - ts > 20_000) this.recentPlatformKeys.delete(k);
+            const maxAge = k.includes('|ordy|') ? 360_000 : 20_000;
+            if (now - ts > maxAge) this.recentPlatformKeys.delete(k);
           }
         }
 
+        const dedupTtl = isOrdy ? 300_000 : 6000;
         const dedupKey = `${parentWeb.id}|${payload.platform}|${payload.section || ''}|${(payload.body || payload.title || '').slice(0, 70)}`;
         const prevTs = this.recentPlatformKeys.get(dedupKey);
-        if (prevTs && now - prevTs < 6000) return;
-        this.recentPlatformKeys.set(dedupKey, now);
+        if (prevTs && now - prevTs < dedupTtl) return;
+
+        if (isOrdy) {
+          const lastOrdyAt = this.lastPlatformNotifAt.get(parentWeb.id) || 0;
+          if (lastOrdyAt > 0 && now - lastOrdyAt < 60_000) return;
+        }
 
         const visible = this.isParentWebCurrentlyVisible(parentWeb.id);
         const hostFocused = !entry.hostWindow.isDestroyed() && entry.hostWindow.isFocused();
-        if (payload.inOpenView && visible && hostFocused) {
+        if ((payload.inOpenView || isOrdy) && visible && hostFocused) {
+          this.recentPlatformKeys.set(dedupKey, now);
           return;
         }
 
+        this.recentPlatformKeys.set(dedupKey, now);
         this.lastPlatformNotifAt.set(parentWeb.id, now);
         const lang = this.getConfig().language;
         const fallbackTitle =
           payload.platform === 'suricata'
             ? tr(lang, `Nuevo mensaje en ${parentWeb.name}`, `New message in ${parentWeb.name}`)
-            : tr(lang, `Modificación en ${parentWeb.name}`, `Update in ${parentWeb.name}`);
+            : payload.section
+              ? `${parentWeb.name} · ${payload.section}`
+              : tr(lang, `Modificación en ${parentWeb.name}`, `Update in ${parentWeb.name}`);
+        const resolvedTitle = isOrdy
+          ? (payload.section ? `${parentWeb.name} · ${payload.section}` : fallbackTitle)
+          : (payload.title || fallbackTitle);
 
         this.triggerNotification(
           entry,
-          payload.title || fallbackTitle,
+          resolvedTitle,
           payload.body || payload.section || tr(lang, 'Nueva actividad detectada', 'New activity detected'),
           payload.count || 1,
-          true,
+          !isOrdy,
         );
         return;
       }
@@ -725,15 +763,40 @@ export class ViewManager {
     for (const entry of this.views.values()) {
       if (!entry.view.webContents.isDestroyed() && entry.view.webContents.id === senderWebContentsId) {
         const parentWeb = this.getConfig().webs.find((w) => w.id === entry.parentWebId);
-        if (parentWeb && parentWeb.notificationsEnabled !== false) {
-          this.triggerNotification(
-            entry,
-            title || parentWeb.name,
-            body || tr(this.getConfig().language, 'Nueva notificación', 'New notification'),
-            1,
-            true,
-          );
+        if (!parentWeb || parentWeb.notificationsEnabled === false) return;
+
+        const now = Date.now();
+        if (this.recentNativeKeys.size > 100) {
+          for (const [k, ts] of this.recentNativeKeys.entries()) {
+            if (now - ts > 120_000) this.recentNativeKeys.delete(k);
+          }
         }
+        const dedupKey = `${parentWeb.id}|${(title || '').slice(0, 80)}|${(body || '').slice(0, 120)}`;
+        const prevTs = this.recentNativeKeys.get(dedupKey);
+        if (prevTs && now - prevTs < 60_000) return;
+
+        const isOrdy =
+          detectNotifierPlatform(parentWeb.id, entry.view.webContents.getURL() || parentWeb.url, parentWeb.name) === 'ordy';
+        if (isOrdy) {
+          const lastOrdyAt = this.lastPlatformNotifAt.get(parentWeb.id) || 0;
+          if (lastOrdyAt > 0 && now - lastOrdyAt < 60_000) return;
+          const visible = this.isParentWebCurrentlyVisible(parentWeb.id);
+          const hostFocused = !entry.hostWindow.isDestroyed() && entry.hostWindow.isFocused();
+          if (visible && hostFocused) {
+            this.recentNativeKeys.set(dedupKey, now);
+            return;
+          }
+          this.lastPlatformNotifAt.set(parentWeb.id, now);
+        }
+
+        this.recentNativeKeys.set(dedupKey, now);
+        this.triggerNotification(
+          entry,
+          title || parentWeb.name,
+          body || tr(this.getConfig().language, 'Nueva notificación', 'New notification'),
+          1,
+          !isOrdy,
+        );
         return;
       }
     }
@@ -754,10 +817,16 @@ export class ViewManager {
         const wc = entry.view.webContents;
         if (wc.isDestroyed()) continue;
 
+        // Ordy/OpeTec uses its dedicated semantic notifier + native Notification bridge
+        const isOrdyPlatform = detectNotifierPlatform(web.id, wc.getURL() || web.url, web.name) === 'ordy';
+
         // Skip redundant DOM polling on focused visible non-NetMon views to save CPU/reflows
         const isNetmon = isNetmonWeb(web);
         const hostFocused = !entry.hostWindow.isDestroyed() && entry.hostWindow.isFocused();
         if (!isNetmon && entry.isVisible && hostFocused && entry.baseline.settled) {
+          continue;
+        }
+        if (isOrdyPlatform) {
           continue;
         }
 
@@ -779,6 +848,7 @@ export class ViewManager {
           b.settled = false;
           b.alertKeys = new Set(snap.alertItems.map((a) => a.key));
           b.badgeSum = snap.badgeSum;
+          b.badgeDipStrikes = 0;
           b.toastKeys = new Set(snap.toasts.map((t) => t.key));
           continue;
         }
@@ -786,6 +856,7 @@ export class ViewManager {
         if (!b.settled) {
           for (const a of snap.alertItems) b.alertKeys.add(a.key);
           b.badgeSum = Math.max(b.badgeSum, snap.badgeSum);
+          b.badgeDipStrikes = 0;
           for (const t of snap.toasts) b.toastKeys.add(t.key);
           b.settled = true;
           continue;
@@ -819,11 +890,12 @@ export class ViewManager {
           }
         }
 
-        // 2. Unread / Notification badge counts (WhatsApp, Wispro, Suricata, Ordy, NetMon)
+        // 2. Unread / Notification badge counts (WhatsApp, Wispro, Suricata, NetMon)
         if (snap.badgeSum > b.badgeSum) {
           const diff = snap.badgeSum - b.badgeSum;
           b.badgeSum = snap.badgeSum;
-          // Evitar doble aviso si el detector interpretado de Suricata/Ordy ya notificó hace < 6s
+          b.badgeDipStrikes = 0;
+          // Evitar doble aviso si el detector interpretado de Suricata ya notificó hace < 6s
           const lastInterp = this.lastPlatformNotifAt.get(web.id) || 0;
           if (Date.now() - lastInterp >= 6000) {
             const label = snap.isWhatsApp
@@ -842,7 +914,14 @@ export class ViewManager {
             );
           }
         } else if (snap.badgeSum < b.badgeSum) {
-          b.badgeSum = snap.badgeSum;
+          // Require 2 consecutive lower polls before lowering baseline (avoids N -> 0 -> N reload phantoms)
+          b.badgeDipStrikes += 1;
+          if (b.badgeDipStrikes >= 2) {
+            b.badgeSum = snap.badgeSum;
+            b.badgeDipStrikes = 0;
+          }
+        } else {
+          b.badgeDipStrikes = 0;
         }
 
         // 3. Live toasts on inactive tabs
@@ -1223,8 +1302,10 @@ export class ViewManager {
         settled: false,
         alertKeys: new Set(),
         badgeSum: 0,
+        badgeDipStrikes: 0,
         toastKeys: new Set(),
         lastTitleCount: 0,
+        titleDipStrikes: 0,
       },
       isVisible: false,
       lastBounds: initialRect,
@@ -1335,8 +1416,9 @@ export class ViewManager {
     const injectRuntimeHooks = () => {
       if (wc.isDestroyed()) return;
       wc.executeJavaScript(NOTIFICATION_HOOK_SCRIPT, false).catch(() => {});
-      // Inyectar detectores interpretados de SuricataCX y Ordy (chat de ticket / cambios en secciones)
-      const notifierPlatform = detectNotifierPlatform(parentWebId, wc.getURL() || web.url);
+      // Inyectar detectores interpretados de SuricataCX y Ordy/OpeTec (chat de ticket / cambios semánticos)
+      const parentCfg = this.getWebConfig(parentWebId);
+      const notifierPlatform = detectNotifierPlatform(parentWebId, wc.getURL() || web.url, parentCfg?.name || web.name);
       if (notifierPlatform) {
         wc.executeJavaScript(getPlatformNotifierScript(notifierPlatform), false).catch(() => {});
       }
@@ -1406,7 +1488,8 @@ export class ViewManager {
       entry.state.url = url;
       syncNavFlags();
       this.emitState(entry);
-      const notifierPlatform = detectNotifierPlatform(parentWebId, url || web.url);
+      const parentCfg = this.getWebConfig(parentWebId);
+      const notifierPlatform = detectNotifierPlatform(parentWebId, url || web.url, parentCfg?.name || web.name);
       if (notifierPlatform && !wc.isDestroyed()) {
         wc.executeJavaScript(getPlatformNotifierScript(notifierPlatform), false).catch(() => {});
       }
@@ -1477,16 +1560,32 @@ export class ViewManager {
         if (count > entry.baseline.lastTitleCount && count > 0) {
           const diff = count - entry.baseline.lastTitleCount;
           entry.baseline.lastTitleCount = count;
-          const lang = this.getConfig().language;
-          this.triggerNotification(
-            entry,
-            tr(lang, `Novedad en ${web.name}`, `Update in ${web.name}`),
-            title,
-            diff,
-            false,
-          );
+          entry.baseline.titleDipStrikes = 0;
+          const parentCfg = this.getWebConfig(parentWebId);
+          const isOrdyTitle =
+            detectNotifierPlatform(parentWebId, wc.getURL() || web.url, parentCfg?.name || web.name) === 'ordy';
+          const now = Date.now();
+          const lastOrdyAt = this.lastPlatformNotifAt.get(parentWebId) || 0;
+          if (!(isOrdyTitle && lastOrdyAt > 0 && now - lastOrdyAt < 60_000)) {
+            if (isOrdyTitle) this.lastPlatformNotifAt.set(parentWebId, now);
+            const lang = this.getConfig().language;
+            this.triggerNotification(
+              entry,
+              tr(lang, `Novedad en ${parentCfg?.name || web.name}`, `Update in ${parentCfg?.name || web.name}`),
+              title,
+              diff,
+              false,
+            );
+          }
+        } else if (count < entry.baseline.lastTitleCount) {
+          // Require 2 consecutive lower title counts before lowering baseline (avoids reload flicker)
+          entry.baseline.titleDipStrikes += 1;
+          if (entry.baseline.titleDipStrikes >= 2) {
+            entry.baseline.lastTitleCount = count;
+            entry.baseline.titleDipStrikes = 0;
+          }
         } else {
-          entry.baseline.lastTitleCount = count;
+          entry.baseline.titleDipStrikes = 0;
         }
       }
       this.emitState(entry);

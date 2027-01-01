@@ -16,8 +16,9 @@
 
 export type NotifierPlatform = 'suricata' | 'ordy';
 
-export function detectNotifierPlatform(webId: string, url: string): NotifierPlatform | null {
+export function detectNotifierPlatform(webId: string, url: string, webName?: string): NotifierPlatform | null {
   const id = (webId || '').toLowerCase();
+  const name = (webName || '').toLowerCase();
   const rawUrl = (url || '').toLowerCase();
   let host = '';
   try {
@@ -29,7 +30,15 @@ export function detectNotifierPlatform(webId: string, url: string): NotifierPlat
   if (id === 'suricata' || host.includes('suricata')) {
     return 'suricata';
   }
-  if (id === 'ordy' || host.includes('ordy.advantun.com') || host.startsWith('ordy.')) {
+  if (
+    id === 'ordy' ||
+    id.includes('opetec') ||
+    name.includes('ordy') ||
+    name.includes('opetec') ||
+    host.includes('ordy.advantun.com') ||
+    host.startsWith('ordy.') ||
+    host.includes('opetec')
+  ) {
     return 'ordy';
   }
   return null;
@@ -401,7 +410,7 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     if (/client|cliente|customer|abonado/.test(hay)) return 'Clientes';
     if (/pendient|pending|backlog|por[-_ ]?hacer/.test(hay)) return 'Pendientes';
     if (/stock|almac[eé]n|inventar|warehouse|dep[oó]sito|material|producto/.test(hay)) return 'Stock y Almacén';
-    if (/dashboard|panel|tarea|task|orden|order|board|kanban|inicio|home/.test(hay)) return 'Panel de tareas';
+    if (/dashboard|panel|tarea|task|orden|order|board|kanban|inicio|home|ticket|reclamo/.test(hay)) return 'Panel de tareas';
     return '';
   };
 
@@ -424,41 +433,90 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     return 'Panel de tareas';
   };
 
-  let lastUserInputAt = 0;
-  const markUserInput = () => { lastUserInputAt = Date.now(); };
-  window.addEventListener('pointerdown', markUserInput, true);
-  window.addEventListener('keydown', markUserInput, true);
-  window.addEventListener('submit', markUserInput, true);
+  const GRACE_MS = 15000;
+  const OWN_ACTION_SUPPRESS_MS = 15000;
+  const GLOBAL_COOLDOWN_MS = 60000;
+  const SECTION_COOLDOWN_MS = 120000;
+  const WS_DEDUP_MS = 300000;
 
+  let ignoreUntil = Date.now() + GRACE_MS;
+  let suppressOwnActionsUntil = 0;
   let lastHref = location.href;
-  let ignoreDomUntil = Date.now() + 3000;
 
-  // Cooldown / agrupación por sección (10 s)
-  const sectionCooldown = new Map();
-  const emitOrdyChange = (kind, section, summary, isOwnRecentAction) => {
-    const sec = section || getCurrentSection();
-    const curSec = getCurrentSection();
-    const inOpenView = Boolean(
-      sec === curSec &&
-      document.visibilityState === 'visible' &&
-      document.hasFocus() &&
-      isOwnRecentAction
-    );
+  const bumpOwnAction = () => {
+    const target = Date.now() + OWN_ACTION_SUPPRESS_MS;
+    if (target > suppressOwnActionsUntil) suppressOwnActionsUntil = target;
+  };
+  window.addEventListener('pointerdown', bumpOwnAction, true);
+  window.addEventListener('keydown', bumpOwnAction, true);
+  window.addEventListener('submit', bumpOwnAction, true);
+
+  const checkRouteChange = () => {
+    if (location.href !== lastHref) {
+      lastHref = location.href;
+      ignoreUntil = Date.now() + GRACE_MS;
+      LOG('route changed -> grace 15s', lastHref);
+    }
+  };
+  window.addEventListener('popstate', checkRouteChange, true);
+  window.addEventListener('hashchange', checkRouteChange, true);
+  window.setInterval(checkRouteChange, 2000);
+  try {
+    const origPush = history.pushState;
+    if (typeof origPush === 'function' && !origPush.__advHubOrdyPatched) {
+      const wrappedPush = function () {
+        const r = origPush.apply(this, arguments);
+        checkRouteChange();
+        return r;
+      };
+      wrappedPush.__advHubOrdyPatched = true;
+      history.pushState = wrappedPush;
+    }
+    const origReplace = history.replaceState;
+    if (typeof origReplace === 'function' && !origReplace.__advHubOrdyPatched) {
+      const wrappedReplace = function () {
+        const r = origReplace.apply(this, arguments);
+        checkRouteChange();
+        return r;
+      };
+      wrappedReplace.__advHubOrdyPatched = true;
+      history.replaceState = wrappedReplace;
+    }
+  } catch (_) {}
+
+  const isSuppressed = () => {
     const now = Date.now();
-    const entry = sectionCooldown.get(sec);
-    if (entry && now - entry.lastSent < 10000) {
-      entry.pendingCount += 1;
+    if (now < ignoreUntil || now < suppressOwnActionsUntil) return true;
+    try {
+      if (document.visibilityState === 'visible' && document.hasFocus()) return true;
+    } catch (_) {}
+    return false;
+  };
+
+  let lastGlobalSentAt = 0;
+  const sectionLastSent = new Map();
+
+  const emitOrdyChange = (kind, section, summary) => {
+    if (isSuppressed()) return;
+    const sec = section || getCurrentSection();
+    const now = Date.now();
+    if (lastGlobalSentAt > 0 && now - lastGlobalSentAt < GLOBAL_COOLDOWN_MS) {
       return;
     }
-    sectionCooldown.set(sec, { lastSent: now, pendingCount: 0 });
+    const prevSecTs = sectionLastSent.get(sec) || 0;
+    if (prevSecTs > 0 && now - prevSecTs < SECTION_COOLDOWN_MS) {
+      return;
+    }
+    lastGlobalSentAt = now;
+    sectionLastSent.set(sec, now);
     const payload = {
       platform: 'ordy',
       kind,
-      title: 'Ordy · ' + sec,
-      body: summary || ('Modificación detectada en ' + sec),
+      title: sec,
+      body: summary || ('Actualización en ' + sec),
       count: 1,
       section: sec,
-      inOpenView,
+      inOpenView: false,
     };
     LOG('emit', payload);
     try {
@@ -466,8 +524,129 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     } catch (_) {}
   };
 
-  // 1) Red: fetch & XMLHttpRequest
-  const IGNORE_URL_RE = /analytics|telemetry|heartbeat|health|ping|auth|login|refresh[-_]?token|logout|log(s)?\b|sockjs|hot-update|\.(js|css|png|jpg|jpeg|svg|woff2?|ico|map)(\?|$)/i;
+  // Canonicalization & volatile-field stripping
+  const VOLATILE_KEYS = new Set([
+    'timestamp', 'ts', 'time', 'now', 'servertime', 'generatedat', 'fetchedat',
+    'checkedat', 'syncedat', 'refreshedat', 'lastseen', 'lastactivity',
+    'expiresat', 'ttl', 'uptime', 'elapsed', 'elapsedms', 'duration', 'durationms',
+    'latency', 'requestid', 'traceid', 'spanid', 'csrf', 'csrftoken', 'nonce',
+    'token', 'accesstoken', 'refreshtoken', 'sessionid', 'etag', 'onlineusers',
+    'activeusers', 'presence', 'heartbeat', 'cursor', 'age', 'relativetime',
+    'createdago', 'updatedago', 'lastupdated', 'buildtime', 'serverdate',
+    'currentdate', 'currenttime', 'pollid', 'seq', 'version'
+  ]);
+  const VOLATILE_KEY_RE = /^(lastseen|onlineuser|activeuser|servertim|generatedat|fetchedat|checkedat|syncedat|refreshedat|expiresat|requestid|traceid|csrf)/;
+  const RELATIVE_TIME_VAL_RE = /^(hace\s+\d+\s*\w+|\d+\s*(s|seg|sec|secs|m|min|mins|h|hr|hrs|hs|d|day|days)\s*(ago)?|ahora|just now)$/i;
+  const RECORD_ARRAY_KEYS = [
+    'data', 'items', 'results', 'rows', 'records', 'tasks', 'tareas',
+    'orders', 'ordenes', 'pendientes', 'clientes', 'clients', 'events',
+    'eventos', 'stock', 'products', 'productos', 'tickets'
+  ];
+  const RECORD_SIGNAL_KEYS = [
+    'id', '_id', 'uuid', 'code', 'codigo', 'number', 'numero', 'title', 'titulo',
+    'name', 'nombre', 'subject', 'asunto', 'status', 'estado', 'description', 'descripcion'
+  ];
+  const RECORD_ID_KEYS = ['id', '_id', 'uuid', 'code', 'codigo', 'number', 'numero', 'taskId', 'orderId', 'ticketId'];
+  const RECORD_LABEL_KEYS = ['title', 'titulo', 'name', 'nombre', 'subject', 'asunto', 'code', 'codigo', 'description', 'descripcion'];
+
+  const isVolatileKey = (k) => {
+    const nk = String(k || '').toLowerCase().replace(/[_-]/g, '');
+    return VOLATILE_KEYS.has(nk) || VOLATILE_KEY_RE.test(nk);
+  };
+
+  const stripVolatile = (val, depth) => {
+    if (depth > 8 || val === null || val === undefined) return val;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (RELATIVE_TIME_VAL_RE.test(trimmed)) return undefined;
+      return val;
+    }
+    if (typeof val !== 'object') return val;
+    if (Array.isArray(val)) {
+      const arr = [];
+      for (let i = 0; i < val.length; i++) {
+        const cleaned = stripVolatile(val[i], depth + 1);
+        if (cleaned !== undefined) arr.push(cleaned);
+      }
+      return arr;
+    }
+    const out = {};
+    const keys = Object.keys(val).sort();
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (isVolatileKey(k)) continue;
+      const cleaned = stripVolatile(val[k], depth + 1);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+    return out;
+  };
+
+  const stableStringify = (val) => {
+    if (val === null || val === undefined) return 'null';
+    if (typeof val !== 'object') return JSON.stringify(val);
+    if (Array.isArray(val)) {
+      const parts = [];
+      for (let i = 0; i < val.length; i++) parts.push(stableStringify(val[i]));
+      return '[' + parts.join(',') + ']';
+    }
+    const keys = Object.keys(val).sort();
+    const parts = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      parts.push(JSON.stringify(k) + ':' + stableStringify(val[k]));
+    }
+    return '{' + parts.join(',') + '}';
+  };
+
+  const hasRecordSignal = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    for (let i = 0; i < RECORD_SIGNAL_KEYS.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(obj, RECORD_SIGNAL_KEYS[i])) return true;
+    }
+    return false;
+  };
+
+  const getItemIdAndLabel = (obj, fallbackSig) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      return { key: fallbackSig, label: '' };
+    }
+    let key = '';
+    for (let i = 0; i < RECORD_ID_KEYS.length; i++) {
+      const v = obj[RECORD_ID_KEYS[i]];
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        key = String(v).trim();
+        break;
+      }
+    }
+    let label = '';
+    for (let i = 0; i < RECORD_LABEL_KEYS.length; i++) {
+      const v = obj[RECORD_LABEL_KEYS[i]];
+      if (typeof v === 'string' && v.trim().length >= 2) {
+        label = v.replace(/\s+/g, ' ').trim().slice(0, 75);
+        break;
+      }
+    }
+    return { key: key || fallbackSig, label };
+  };
+
+  const extractDomainArray = (cleaned, depth) => {
+    if (!cleaned || typeof cleaned !== 'object' || depth > 2) return null;
+    if (Array.isArray(cleaned)) return cleaned;
+    for (let i = 0; i < RECORD_ARRAY_KEYS.length; i++) {
+      const k = RECORD_ARRAY_KEYS[i];
+      if (Array.isArray(cleaned[k])) return cleaned[k];
+    }
+    if (cleaned.data && typeof cleaned.data === 'object' && !Array.isArray(cleaned.data)) {
+      return extractDomainArray(cleaned.data, depth + 1);
+    }
+    if (cleaned.result && typeof cleaned.result === 'object' && !Array.isArray(cleaned.result)) {
+      return extractDomainArray(cleaned.result, depth + 1);
+    }
+    return null;
+  };
+
+  // 1) Network: fetch & XMLHttpRequest (semantic GET diff only; POST/PUT/PATCH/DELETE only suppress echoes)
+  const IGNORE_URL_RE = /analytics|telemetry|heartbeat|health|ping|pong|presence|online|session|profile|\/me(\/|$|\?)|config|settings|\/meta(\/|$|\?)|metrics|stats|auth|login|refresh[-_]?token|logout|log(s)?\b|sockjs|socket\.io|hot-update|version|csrf|nonce|\.(js|css|png|jpg|jpeg|svg|woff2?|ico|map)(\?|$)/i;
   const VOLATILE_PARAMS = new Set(['_', 't', 'ts', 'timestamp', 'nocache', 'cb', 'v', 'r', 'rand', 'token', 'nonce']);
 
   const normalizeEndpointKey = (rawUrl) => {
@@ -487,30 +666,137 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     }
   };
 
-  const endpointHashes = new Map();
+  const endpointStates = new Map();
+
   const processNetworkResponse = (method, rawUrl, status, bodyText) => {
     if (status < 200 || status >= 300) return;
+    const upperMethod = String(method || 'GET').toUpperCase();
+    if (upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'PATCH' || upperMethod === 'DELETE') {
+      // Never notify on outgoing mutations; suppress immediate GET refetch echoes
+      bumpOwnAction();
+      return;
+    }
+    if (upperMethod !== 'GET') return;
+
     const key = normalizeEndpointKey(rawUrl);
     if (!key) return;
-    const upperMethod = String(method || 'GET').toUpperCase();
-    const secFromUrl = classifySection(key) || getCurrentSection();
-    const recentUser = Date.now() - lastUserInputAt < 4000;
+    if (typeof bodyText !== 'string' || bodyText.length < 2 || bodyText.length > 512000) return;
+    const trimmed = bodyText.trim();
+    if (trimmed[0] !== '{' && trimmed[0] !== '[') return;
 
-    if (upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'PATCH' || upperMethod === 'DELETE') {
-      emitOrdyChange('data-change', secFromUrl, 'Cambios guardados en ' + secFromUrl, recentUser);
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (_) {
       return;
     }
 
-    if (upperMethod === 'GET' && typeof bodyText === 'string' && bodyText.length > 2 && bodyText.length < 512000) {
-      const trimmed = bodyText.trim();
-      if (trimmed[0] !== '{' && trimmed[0] !== '[') return;
-      const hash = djb2(trimmed);
-      const prevHash = endpointHashes.get(key);
-      endpointHashes.set(key, hash);
-      if (prevHash !== undefined && prevHash !== hash) {
-        emitOrdyChange('data-change', secFromUrl, 'Actualización de datos en ' + secFromUrl, recentUser);
+    const cleaned = stripVolatile(parsed, 0);
+    if (!cleaned || typeof cleaned !== 'object') return;
+
+    const secFromUrl = classifySection(key);
+    const prev = endpointStates.get(key);
+    const arr = extractDomainArray(cleaned, 0);
+
+    let sig = '';
+    let itemCount = 0;
+    let itemMap = null;
+
+    if (arr !== null) {
+      if (arr.length > 0 && !arr.some((it) => hasRecordSignal(it))) {
+        return;
+      }
+      if (arr.length === 0 && !prev && !secFromUrl) {
+        return;
+      }
+      itemCount = arr.length;
+      itemMap = new Map();
+      const itemSigs = [];
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        const iSig = djb2(stableStringify(item));
+        itemSigs.push(iSig);
+        const info = getItemIdAndLabel(item, iSig);
+        if (!itemMap.has(info.key)) itemMap.set(info.key, info.label);
+      }
+      itemSigs.sort();
+      sig = djb2('arr:' + itemSigs.join('|'));
+    } else {
+      // Non-array JSON: require recognizable domain endpoint and >= 3 stable keys
+      if (!secFromUrl) return;
+      const keys = Object.keys(cleaned);
+      if (keys.length < 3) return;
+      sig = djb2('obj:' + stableStringify(cleaned));
+    }
+
+    if (!prev) {
+      endpointStates.set(key, {
+        lastSig: sig,
+        itemCount,
+        itemMap,
+        recentSigs: [sig],
+        emptyDipCount: 0,
+      });
+      return;
+    }
+
+    if (prev.lastSig === sig) {
+      prev.emptyDipCount = 0;
+      return;
+    }
+
+    // Empty-dip guard (N -> 0 -> N reload phantom)
+    if (prev.itemCount > 0 && itemCount === 0) {
+      prev.emptyDipCount = (prev.emptyDipCount || 0) + 1;
+      if (prev.emptyDipCount < 2) return;
+      prev.lastSig = sig;
+      prev.itemCount = 0;
+      prev.itemMap = itemMap;
+      prev.emptyDipCount = 0;
+      prev.recentSigs.push(sig);
+      if (prev.recentSigs.length > 4) prev.recentSigs.shift();
+      return;
+    }
+    prev.emptyDipCount = 0;
+
+    // Ping-pong guard (A -> B -> A -> B)
+    if (prev.recentSigs.indexOf(sig) !== -1) {
+      prev.lastSig = sig;
+      prev.itemCount = itemCount;
+      prev.itemMap = itemMap;
+      return;
+    }
+
+    const prevItemCount = prev.itemCount;
+    const prevItemMap = prev.itemMap;
+
+    prev.recentSigs.push(sig);
+    if (prev.recentSigs.length > 4) prev.recentSigs.shift();
+    prev.lastSig = sig;
+    prev.itemCount = itemCount;
+    prev.itemMap = itemMap;
+
+    if (isSuppressed()) return;
+
+    const sec = secFromUrl || getCurrentSection();
+    let summary = 'Actualización en ' + sec;
+    if (itemMap && prevItemMap) {
+      const addedLabels = [];
+      itemMap.forEach((label, itemKey) => {
+        if (!prevItemMap.has(itemKey)) addedLabels.push(label);
+      });
+      if (addedLabels.length === 1) {
+        summary = addedLabels[0]
+          ? ('+1 en ' + sec + ': ' + addedLabels[0])
+          : ('+1 novedad en ' + sec);
+      } else if (addedLabels.length > 1) {
+        const first = addedLabels.find((l) => l);
+        summary = '+' + addedLabels.length + ' novedades en ' + sec + (first ? (': ' + first) : '');
+      } else if (itemCount < prevItemCount) {
+        summary = 'Actualización en ' + sec + ' (' + itemCount + ' registros)';
       }
     }
+    emitOrdyChange('data-change', sec, summary);
   };
 
   try {
@@ -518,12 +804,17 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     if (typeof nativeFetch === 'function' && !nativeFetch.__advHubOrdyPatched) {
       const wrappedFetch = function (input, init) {
         const url = typeof input === 'string' ? input : (input && input.url) || '';
-        const method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+        const method = String((init && init.method) || (input && typeof input === 'object' && input.method) || 'GET').toUpperCase();
+        if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+          bumpOwnAction();
+        }
         return nativeFetch.apply(this, arguments).then((res) => {
           try {
             const ct = (res.headers && res.headers.get('content-type')) || '';
-            if (res.ok && (ct.includes('json') || method.toUpperCase() !== 'GET')) {
+            if (res.ok && method === 'GET' && ct.includes('json')) {
               res.clone().text().then((txt) => processNetworkResponse(method, url, res.status, txt)).catch(() => {});
+            } else if (res.ok && method !== 'GET') {
+              bumpOwnAction();
             }
           } catch (_) {}
           return res;
@@ -545,6 +836,10 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
         return origOpen.apply(this, arguments);
       };
       XHR.prototype.send = function () {
+        const m = String(this.__advMethod || 'GET').toUpperCase();
+        if (m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE') {
+          bumpOwnAction();
+        }
         this.addEventListener('load', function () {
           try {
             const txt = typeof this.responseText === 'string' ? this.responseText : '';
@@ -557,13 +852,114 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     }
   } catch (_) {}
 
-  // 2) Tiempo real: WebSocket y EventSource
-  const HEARTBEAT_RE = /^\s*("?(ping|pong|heartbeat|keep.?alive|typing|presence|ack)"?|\d{1,3})\s*$/i;
+  // 2) Realtime: WebSocket and EventSource (strict JSON domain/mutation events only)
+  const IGNORE_WS_EVENT_RE = /(ping|pong|heartbeat|keep.?alive|typing|presence|online|offline|phx_reply|phx_join|phx_leave|pusher:pong|pusher:ping|pusher:connection_established|subscription_succeeded|ack|read|delivered|sync|refresh|poll|status|auth|subscribe|unsubscribe|connected|reconnect|error|clock|time|metrics|stats|telemetry|cursor)/i;
+  const DOMAIN_WS_EVENT_RE = /(create|created|update|updated|delete|deleted|assign|assigned|change|changed|new|add|added|remove|removed|move|moved|complete|completed|close|closed|reopen|reopened|task|tarea|order|orden|ticket|client|cliente|pendient|event|evento|agenda|calendar|stock|almacen|product|producto|inventar|comment|comentario|note|nota)/i;
+  const recentWsHashes = new Map();
+
+  const pruneWsHashes = (now) => {
+    if (recentWsHashes.size > 150) {
+      recentWsHashes.forEach((ts, h) => {
+        if (now - ts > WS_DEDUP_MS) recentWsHashes.delete(h);
+      });
+    }
+  };
+
+  const hasIdAndChange = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    let hasId = false;
+    for (let i = 0; i < RECORD_ID_KEYS.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(obj, RECORD_ID_KEYS[i]) && obj[RECORD_ID_KEYS[i]] !== null) {
+        hasId = true;
+        break;
+      }
+    }
+    if (!hasId) return false;
+    const changeKeys = ['action', 'event', 'type', 'status', 'estado', 'title', 'titulo', 'name', 'nombre', 'assignedTo', 'assignee'];
+    for (let i = 0; i < changeKeys.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(obj, changeKeys[i]) && obj[changeKeys[i]] !== null && obj[changeKeys[i]] !== '') {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const handleRealtimeData = (raw) => {
-    if (typeof raw !== 'string' || raw.length < 6 || HEARTBEAT_RE.test(raw)) return;
-    if (/"(ping|pong|heartbeat|typing|presence)"/i.test(raw) && raw.length < 80) return;
-    const sec = classifySection(raw) || getCurrentSection();
-    emitOrdyChange('realtime', sec, 'Cambio en tiempo real en ' + sec, Date.now() - lastUserInputAt < 3500);
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (trimmed.length < 6) return;
+    // Ignore Engine.IO control frames (0, 2, 3, 40, 41, 43)
+    if (/^(0\{|2$|3$|40|41|43)/.test(trimmed)) return;
+
+    let jsonStr = trimmed;
+    const sioMatch = /^\d+(?:\/[^,\[]+,)?(\[[\s\S]*\]|\{[\s\S]*\})$/.exec(trimmed);
+    if (sioMatch) jsonStr = sioMatch[1];
+    if (jsonStr[0] !== '{' && jsonStr[0] !== '[') return;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch (_) {
+      return;
+    }
+
+    let eventName = '';
+    let payloadObj = parsed;
+    if (Array.isArray(parsed)) {
+      if (typeof parsed[0] === 'string') {
+        eventName = parsed[0];
+        payloadObj = parsed.length > 1 ? parsed[1] : null;
+      } else {
+        return;
+      }
+    } else if (parsed && typeof parsed === 'object') {
+      eventName = String(parsed.event || parsed.type || parsed.action || '');
+    } else {
+      return;
+    }
+
+    if (eventName && IGNORE_WS_EVENT_RE.test(eventName)) return;
+    if (payloadObj && typeof payloadObj === 'object' && !Array.isArray(payloadObj)) {
+      const innerEv = String(payloadObj.event || payloadObj.type || payloadObj.action || '');
+      if (innerEv && IGNORE_WS_EVENT_RE.test(innerEv)) return;
+      if (!eventName && innerEv) eventName = innerEv;
+    }
+
+    const candidateEntity =
+      payloadObj && typeof payloadObj === 'object' && !Array.isArray(payloadObj)
+        ? (payloadObj.data && typeof payloadObj.data === 'object' && !Array.isArray(payloadObj.data)
+            ? payloadObj.data
+            : payloadObj.payload && typeof payloadObj.payload === 'object' && !Array.isArray(payloadObj.payload)
+              ? payloadObj.payload
+              : payloadObj)
+        : null;
+
+    const isDomainEvent = Boolean(eventName && DOMAIN_WS_EVENT_RE.test(eventName));
+    const isEntityChange = hasIdAndChange(candidateEntity) || hasIdAndChange(payloadObj);
+    if (!isDomainEvent && !isEntityChange) return;
+
+    const cleanedPayload = stripVolatile(payloadObj, 0);
+    if (cleanedPayload === undefined || cleanedPayload === null) return;
+    if (typeof cleanedPayload === 'object' && !Array.isArray(cleanedPayload) && Object.keys(cleanedPayload).length === 0) {
+      return;
+    }
+
+    const canonical = stableStringify({ event: eventName, data: cleanedPayload });
+    const hash = djb2(canonical);
+    const now = Date.now();
+    pruneWsHashes(now);
+    const prevTs = recentWsHashes.get(hash);
+    if (prevTs && now - prevTs < WS_DEDUP_MS) return;
+    recentWsHashes.set(hash, now);
+
+    if (isSuppressed()) return;
+
+    const sec = classifySection(eventName + ' ' + canonical.slice(0, 200)) || getCurrentSection();
+    const labelInfo = getItemIdAndLabel(candidateEntity, '');
+    const summary = labelInfo.label
+      ? ('Actualización en ' + sec + ': ' + labelInfo.label)
+      : ('Cambio en tiempo real en ' + sec);
+    emitOrdyChange('realtime', sec, summary);
   };
 
   try {
@@ -598,113 +994,7 @@ const ORDY_NOTIFIER_SCRIPT = String.raw`
     }
   } catch (_) {}
 
-  // 3) DOM estable (MutationObserver + diff de líneas normalizadas)
-  const NOISE_SEL = 'input,textarea,select,[class*="clock" i],[class*="timer" i],[class*="spinner" i],[class*="loader" i],[class*="loading" i],[class*="progress" i],[class*="toast" i],[class*="tooltip" i],[class*="dropdown" i]';
-  const normalizeDomLine = (s) =>
-    String(s || '')
-      .replace(/\b\d{1,2}:\d{2}(:\d{2})?\b/g, '')
-      .replace(/\b(hace\s+\d+\s*\w+|\d+\s*(s|seg|sec|m|min|h|hr|hs|d)\s*(ago)?|ahora|just now)\b/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  const captureMainLines = () => {
-    const root = document.querySelector('main, [role="main"], #app, #root, .content') || document.body;
-    if (!root) return [];
-    const rawText = root.innerText || '';
-    const lines = rawText
-      .split(/\r?\n/)
-      .map(normalizeDomLine)
-      .filter((l) => l.length >= 3 && l.length <= 160);
-    return lines.slice(0, 400);
-  };
-
-  let domDirty = false;
-  let baselineSig = '';
-  let baselineLines = [];
-  let pendingSig = '';
-  let pendingLines = [];
-
-  const isNoiseNode = (node) => {
-    const el = node && node.nodeType === 1 ? node : node && node.parentElement;
-    if (!el || !el.closest) return false;
-    return Boolean(el.closest(NOISE_SEL));
-  };
-
-  const domObserver = new MutationObserver((mutations) => {
-    for (const m of mutations) {
-      if (!isNoiseNode(m.target)) {
-        domDirty = true;
-        break;
-      }
-    }
-  });
-
-  const attachDomObserver = () => {
-    if (document.body) {
-      domObserver.observe(document.body, { childList: true, characterData: true, subtree: true });
-      baselineLines = captureMainLines();
-      baselineSig = djb2(baselineLines.join('\n'));
-    } else {
-      window.setTimeout(attachDomObserver, 500);
-    }
-  };
-  attachDomObserver();
-
-  window.setInterval(() => {
-    try {
-      if (location.href !== lastHref) {
-        lastHref = location.href;
-        ignoreDomUntil = Date.now() + 3000;
-        domDirty = false;
-        pendingSig = '';
-        baselineLines = captureMainLines();
-        baselineSig = djb2(baselineLines.join('\n'));
-        return;
-      }
-      if (Date.now() < ignoreDomUntil) {
-        baselineLines = captureMainLines();
-        baselineSig = djb2(baselineLines.join('\n'));
-        domDirty = false;
-        return;
-      }
-      if (!domDirty && !pendingSig) return;
-      domDirty = false;
-
-      const lines = captureMainLines();
-      const sig = djb2(lines.join('\n'));
-      if (sig === baselineSig) {
-        pendingSig = '';
-        return;
-      }
-
-      // Requerir estabilidad en 2 ciclos consecutivos para descartar animaciones/transiciones
-      if (pendingSig !== sig) {
-        pendingSig = sig;
-        pendingLines = lines;
-        return;
-      }
-
-      // Cambio estable confirmado
-      const prevSet = new Set(baselineLines);
-      const addedLine = pendingLines.find((l) => !prevSet.has(l));
-      baselineLines = pendingLines;
-      baselineSig = sig;
-      pendingSig = '';
-
-      const recentUser = Date.now() - lastUserInputAt < 4500;
-      if (recentUser && document.hasFocus() && document.visibilityState === 'visible') {
-        return;
-      }
-
-      const sec = getCurrentSection();
-      const summary = addedLine
-        ? ('Cambio en ' + sec + ': ' + addedLine.slice(0, 85))
-        : ('Modificación detectada en ' + sec);
-      emitOrdyChange('dom-change', sec, summary, recentUser);
-    } catch (_) {}
-  }, 2500);
-
-  LOG('Ordy notifier initialized');
+  LOG('Ordy/OpeTec semantic notifier initialized');
 })();
 `;
 

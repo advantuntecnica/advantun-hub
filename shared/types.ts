@@ -47,6 +47,21 @@ export interface ShiftNoteItem {
   updatedAt: number;
 }
 
+export type ReminderPriority = 'low' | 'normal' | 'high';
+
+export interface ReminderItem {
+  id: string;
+  title: string;
+  notes?: string;
+  dueAt?: number | null;
+  priority: ReminderPriority;
+  completed: boolean;
+  completedAt?: number | null;
+  notifiedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface ActivityHistoryItem {
   id: string;
   kind: 'web' | 'subtab' | 'quickweb' | 'tool' | 'nettools' | 'google';
@@ -477,6 +492,8 @@ export interface AppConfig {
   uiEffects?: UiEffectsLevel;
   /** Notas de turno / scratchpad rápido con detección inteligente de IPs y URLs. */
   shiftNotes?: ShiftNoteItem[];
+  /** Recordatorios personales locales del usuario (sin sincronización ni uso compartido). */
+  reminders?: ReminderItem[];
   /** Historial de las últimas 20 actividades (webs, pestañas, herramientas .exe) para reabrir fácilmente. */
   activityHistory?: ActivityHistoryItem[];
   /** Experimental: embebe el navegador real de Google en modo app sin barra de direcciones ni pestañas (--app). */
@@ -576,7 +593,7 @@ export interface AppToastEvent {
   title: string;
   message?: string;
   actionLabel?: string;
-  actionType?: 'open-path' | 'show-in-folder' | 'open-settings' | 'focus-web' | 'open-google-workspace' | 'start-app-update' | 'install-app-update';
+  actionType?: 'open-path' | 'show-in-folder' | 'open-settings' | 'focus-web' | 'open-google-workspace' | 'start-app-update' | 'install-app-update' | 'open-reminders';
   actionPayload?: string;
 }
 
@@ -1467,6 +1484,14 @@ export interface ElectronAPI {
   onNetmonPopupStateChange: (cb: (open: boolean) => void) => () => void;
   onNetmonOpenSettings: (cb: () => void) => () => void;
   onNetmonOpenUrl: (cb: (url: string) => void) => () => void;
+
+  // Personal local Reminders floating popup (bottom-right, per-user only)
+  remindersPopupToggle: () => Promise<boolean>;
+  remindersPopupOpen: () => Promise<boolean>;
+  remindersPopupClose: () => void;
+  remindersPopupSetPinned: (pinned: boolean) => void;
+  onRemindersPopupStateChange: (cb: (open: boolean) => void) => () => void;
+  onReminderDue: (cb: (reminder: ReminderItem) => void) => () => void;
 
   // Window controls
   windowMinimize: () => void;
